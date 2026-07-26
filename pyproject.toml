@@ -1,0 +1,55 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "spartan"
+version = "0.1.0"
+description = "IO-aware block-sparse MLPs for transformers"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Nadim Isaac" }]
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.5",
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+# GPU boxes only (triton has no macOS wheels). torch's CUDA builds bundle a
+# compatible triton on Linux; this extra pins a floor for standalone installs.
+gpu = ["triton>=3.2"]
+# Phases 4-5 (model integration + training harness). Not needed for kernel work.
+research = [
+    "transformers>=4.51",
+    "datasets>=2.20",
+    "wandb>=0.17",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/spartan"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# Explicit select so user-level ruff configs don't leak stricter rules into CI/local runs.
+select = ["E4", "E7", "E9", "F", "I"]
+ignore = ["E731"]  # vendored kernels and bench use `grid = lambda META: ...` idiomatically
+
+[tool.ruff.lint.per-file-ignores]
+# Vendored third-party code kept close to upstream formatting.
+"src/spartan/kernels/blocksparse_tillet.py" = ["E501", "E741"]
+"src/spartan/kernels/dense_matmul.py" = ["E501"]

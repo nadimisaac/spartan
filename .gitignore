@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+
+# Experiment outputs
+results/
+wandb/
+outputs/
+*.ckpt
+*.pt
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

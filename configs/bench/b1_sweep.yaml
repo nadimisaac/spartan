@@ -1,0 +1,17 @@
+# B1 microbenchmark grid (docs/REBUILD_PLAN.md §7).
+# Shapes are X(M,K) @ W(K,N) with W the (out=N, in=K) projection.
+# Qwen3 dims per published configs — re-verify against the HF config.json at Phase 4.
+shapes:
+  - { name: qwen3_1p7b_gate_up, K: 2048, N: 6144 }
+  - { name: qwen3_1p7b_down, K: 6144, N: 2048 }
+  - { name: qwen3_8b_gate_up, K: 4096, N: 12288 }
+  - { name: qwen3_8b_down, K: 12288, N: 4096 }
+
+# M = batch x seq rows sharing one trip through the weights.
+# 1 = single-stream decode; 16-256 = batched decode; 4k-16k = training/prefill.
+M: [1, 16, 256, 4096, 16384]
+
+sparsity: [0.0, 0.2, 0.5, 0.8]
+block_size: [16, 32, 64, 128]
+dtype: [bf16, fp16]
+seed: 0
