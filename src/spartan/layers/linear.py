@@ -1,4 +1,4 @@
-"""The four linear-layer implementations — HAND-IMPLEMENTED, Phase 3.
+"""The four linear-layer implementations.
 
 These are the experimental conditions of the whole project, as one config axis
 (docs/REBUILD_PLAN.md §5.2). All four must be numerically equivalent given the
@@ -30,7 +30,7 @@ The four implementations
                the kernel still loads every block. Sparsity saves nothing here,
                by design.
 
-"io_aware"     Condition C — the intervention. Requirements (Bug 2, plan §4):
+"io_aware"     Condition C — the intervention. Requirements (the checkpoint bug, plan §4):
                - Holds a dense weight + layout buffer at construction; behaves
                  like "masked" until sparsify() is called.
                - sparsify() is an EXPLICIT one-time step: compresses

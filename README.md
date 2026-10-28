@@ -16,12 +16,13 @@ out of a Stanford CS224N course project ("SpeedyMLP"); see
 ```
 src/spartan/
 ├── kernels/     dense_matmul (fair dense baseline) · blocksparse_tillet (vendored
-│                reference, the baseline to beat) · blocksparse_v2 (ours — Phase 2)
-├── layers/      masks · four linear impls (the experimental conditions) · SwiGLU MLP
-├── bench/       B1 GEMM sweep harness · roofline model
-├── models/      Phase 4: patch sparse MLPs into HF Qwen3 (empty by design)
-├── data/        Phase 5: FineWeb-Edu (empty by design)
-└── training/    Phase 5: loop, timing, checkpoints (empty by design)
+│                reference, the baseline to beat) · blocksparse_v2 (ours)
+├── layers/      masks + block-pruning scores · four linear impls (the experimental
+│                conditions) · SwiGLU MLP
+├── bench/       kernel sweep harness (GEMM microbenchmarks) · roofline model
+├── models/      patch sparse MLPs into HF Qwen3-1.7B
+├── data/        tokenized calibration / eval / timing-loop data
+└── training/    minimal timing loop, metadata-validated checkpoints
 ```
 
 ## Setup
@@ -32,22 +33,25 @@ uv sync --extra gpu        # GPU box: adds triton
 uv run pytest              # GPU tests self-skip without CUDA
 ```
 
-## The hand-implementation workflow
+## Status and workflow
 
-The learning-critical code is deliberately unimplemented: stubs carry the full
-spec in their docstrings, and the tests are the executable version of each spec,
-marked `xfail(raises=NotImplementedError)`. While a stub raises, the suite stays
-green; implement it and passing tests surface as `XPASS` (then delete the xfail
-mark); implement it *wrong* and the tests fail loudly.
+Scope and order of work are in the plan's
+[§12 one-month scope](docs/REBUILD_PLAN.md#12-one-month-scope-2026-10-27--supersedes-8):
+the kernel sweep on A100/H100, our own block-sparse kernel
+(`blocksparse_v2`) against the vendored Tillet baseline, a one-shot block-pruning
+quality study on Qwen3-1.7B, training-step timing, and a report.
 
-Implementation order (see the plan §8):
+Unimplemented modules carry their spec in the module docstring, and the tests in
+`tests/` and `tests/gpu/` are the executable version of each spec, marked
+`xfail(raises=NotImplementedError)` until the implementation lands. Spec tests
+are never weakened to make code pass. Lab notes go in
+[docs/kernel-notes.md](docs/kernel-notes.md), one entry per kernel milestone.
 
-1. `layers/masks.py` + `bench/roofline.py` — warm-ups; specs in `tests/`
-2. Wire `tillet_dds` into `bench/gemm_bench.py`, run the B1 sweep on A100/H100
-3. `kernels/blocksparse_v2.py` — the main event; design brief in the module
-4. `layers/linear.py` + `layers/mlp.py` — spec in `tests/gpu/test_linear_equivalence.py`
-
-Lab notes go in [docs/kernel-notes.md](docs/kernel-notes.md).
+```
+uv run pytest             # CPU-safe suite (GPU tests self-skip)
+uv run pytest tests/gpu   # on a CUDA box with `uv sync --extra gpu`
+uv run ruff check .
+```
 
 ## Attribution
 

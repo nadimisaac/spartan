@@ -1,4 +1,4 @@
-"""Roofline analysis — HAND-IMPLEMENTED, Phase 1 (this *is* the systems learning).
+"""Roofline analysis (this *is* the systems learning).
 
 The roofline model answers, per benchmark cell: is this op limited by the ALUs
 or by HBM? Attainable throughput = min(peak_compute, intensity * peak_bandwidth).
@@ -16,7 +16,7 @@ Implement:
     min(peak, intensity * bandwidth / 1000) using GPU_SPECS.
 - machine_balance(gpu: str) -> float
 - A plot or table joining a gemm_bench CSV against the model, per GPU: measured
-  TFLOP/s vs. attainable — the headline B1 figure.
+  TFLOP/s vs. attainable — the headline kernel-sweep figure.
 
 PCIe vs SXM matters (it changed the course results); record the exact variant.
 """

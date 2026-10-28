@@ -88,7 +88,7 @@ def test_io_aware_checkpoint_round_trip():
     b.load_state_dict(a.state_dict())
     torch.testing.assert_close(b(x).float(), ref.float(), rtol=0.0, atol=0.0)
 
-    # Mismatched sparsity config must refuse the checkpoint, loudly (Bug 2).
+    # Mismatched sparsity config must refuse the checkpoint, loudly (the checkpoint bug).
     bad = build_linear(
         "io_aware", K, N, device="cuda", dtype=torch.float16,
         block_size=CFG["block_size"], sparsity=0.2, seed=CFG["seed"],

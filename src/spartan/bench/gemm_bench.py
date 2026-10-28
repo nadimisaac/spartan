@@ -1,12 +1,12 @@
-"""B1 kernel microbenchmark sweep (docs/REBUILD_PLAN.md §7).
+"""Kernel sweep: GEMM microbenchmarks over shape x sparsity x block x dtype (docs/REBUILD_PLAN.md §7).
 
 Harness code — implemented for you so kernel hours go into kernels. The one part
 left to you, deliberately, is *registering ops*: wiring a kernel into the
 registry teaches you its calling convention before you write your own.
 
 Usage (GPU box):
-    python -m spartan.bench.gemm_bench --config configs/bench/b1_sweep.yaml \
-        --ops torch_dense triton_dense --out results/b1.csv
+    python -m spartan.bench.gemm_bench --config configs/bench/kernel_sweep.yaml \
+        --ops torch_dense triton_dense --out results/kernel_sweep.csv
 
 Each measured cell records median latency (triton.testing.do_bench: warmup,
 CUDA events, median of many reps), achieved TFLOP/s on *useful* FLOPs
@@ -82,7 +82,7 @@ def _triton_dense(case: BenchCase):
 
 
 # TODO(you): @register("tillet_dds") — see module docstring.
-# TODO(you): @register("blocksparse_v2") — once M1 lands.
+# TODO(you): @register("blocksparse_v2") — once its forward kernel lands.
 
 
 def useful_tflops(case: BenchCase, ms: float) -> float:
@@ -134,9 +134,9 @@ def run(config_path: str, op_names: list[str], out_path: str) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--config", default="configs/bench/b1_sweep.yaml")
+    p.add_argument("--config", default="configs/bench/kernel_sweep.yaml")
     p.add_argument("--ops", nargs="+", default=["torch_dense", "triton_dense"])
-    p.add_argument("--out", default="results/b1.csv")
+    p.add_argument("--out", default="results/kernel_sweep.csv")
     args = p.parse_args()
     run(args.config, args.ops, args.out)
 

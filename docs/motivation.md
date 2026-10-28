@@ -40,7 +40,7 @@ muting weight-IO effects. Qwen3-1.7B carries ≈75 MB of MLP weights per layer
 (≈2 GB total): no cache hides them. And per-token weight traffic is regime-
 dependent: training/prefill amortize one weight load over thousands of token
 rows, while autoregressive decode streams the full weight matrix per generated
-token — the most weight-IO-bound regime there is. The B1 sweep measures both.
+token — the most weight-IO-bound regime there is. The kernel sweep measures both.
 
 ## Positioning
 

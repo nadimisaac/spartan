@@ -1,4 +1,4 @@
-"""Block-sparse layout and mask generation — HAND-IMPLEMENTED, Phase 1/3.
+"""Block-sparse layout and mask generation.
 
 Specification (tests/test_masks.py is the executable version of this contract):
 
@@ -12,7 +12,7 @@ Specification (tests/test_masks.py is the executable version of this contract):
   torch.Generator seeded with `seed`: same (shape, block_size, sparsity, seed)
   must reproduce the identical layout on every call, on every machine. The seed
   is a *parameter* — never hardcode it (the course repo hardcoded 11711; see
-  docs/REBUILD_PLAN.md §4, Bug 2: checkpoint validity depends on this metadata).
+  docs/REBUILD_PLAN.md §4, the checkpoint bug: checkpoint validity depends on this metadata).
 - Raise ValueError if out_features or in_features is not divisible by block_size.
 
 Design decisions left to you (document your choice in the docstring when you

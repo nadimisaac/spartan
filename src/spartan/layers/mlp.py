@@ -1,4 +1,4 @@
-"""SwiGLU MLP assembled from a chosen linear implementation — HAND-IMPLEMENTED, Phase 3.
+"""SwiGLU MLP assembled from a chosen linear implementation.
 
 Contract:
     SwiGLUMLP(hidden_size, intermediate_size, impl, *, block_size, sparsity, seed)
@@ -11,7 +11,7 @@ built through layers.linear.build_linear(impl, ...) with bias=False and
 seed, seed+1, seed+2 — document the scheme; checkpoint metadata depends on it).
 
 This must be shape- and semantics-compatible with HF's Llama-style MLP module
-(Qwen3's mlp submodule) so models/patch.py (Phase 4) can swap it in directly.
+(Qwen3's mlp submodule) so models/patch.py can swap it in directly.
 Expose sparsify() that forwards to any io_aware projections.
 """
 

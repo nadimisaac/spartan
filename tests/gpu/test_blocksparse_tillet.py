@@ -6,7 +6,7 @@ Conventions mirror the course repo's TritonIOAwareLinear:
     kept blocks of (W*mask).t() stacked in row-major block order, so that
     out = X @ (W*mask).T = F.linear(X, W*mask)
 
-When blocksparse_v2 reaches M1, point these tests at it too (same interface).
+When blocksparse_v2's forward kernel lands, point these tests at it too (same interface).
 """
 
 import pytest

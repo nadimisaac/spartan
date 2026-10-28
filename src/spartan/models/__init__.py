@@ -1,4 +1,3 @@
-"""Phase 4 (intentionally empty for now): patch.py will swap SwiGLUMLP into HF Qwen3.
-
-See docs/REBUILD_PLAN.md §8. Do not build ahead of the kernel phases.
+"""patch.py will swap SwiGLUMLP into HF Qwen3-1.7B and apply one-shot pruning.
+Not yet implemented: plan §12, work item 7.
 """
