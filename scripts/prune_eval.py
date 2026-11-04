@@ -28,6 +28,7 @@ from spartan.data.text import calibration_batches, load_text, perplexity, tokeni
 from spartan.models.patch import (
     CRITERIA,
     collect_calibration_stats,
+    decoder_layers,
     load_qwen3,
     prune_hf_mlps_in_place,
     prune_unstructured_wanda_in_place,
@@ -35,8 +36,8 @@ from spartan.models.patch import (
     snapshot_mlp_weights,
 )
 
-FIELDS = ["model", "criterion", "block_size", "sparsity", "layout", "ppl", "kept_fraction",
-          "n_windows", "seq_len", "seconds", "gpu"]
+FIELDS = ["model", "criterion", "block_size", "sparsity", "layout", "skip_layers", "ppl",
+          "kept_fraction", "n_windows", "seq_len", "seconds", "gpu"]
 
 
 def main() -> None:
@@ -56,6 +57,9 @@ def main() -> None:
     p.add_argument("--no-unstructured", action="store_true")
     p.add_argument("--out", default="results/prune_eval.csv")
     p.add_argument("--quick", action="store_true", help="tiny grid + 8 eval windows")
+    p.add_argument("--skip-layers", type=int, default=0,
+                   help="leave the first N decoder layers dense (massive-activation layers; "
+                        "the per-layer ablation showed layers 0 and 2 alone collapse the model)")
     args = p.parse_args()
     if args.quick:
         args.criteria, args.blocks, args.sparsities = ["magnitude", "wanda"], [64], [0.5]
@@ -78,6 +82,8 @@ def main() -> None:
         print(f"calibration: {stats.n_tokens} tokens, grads={need_grads}, {time.time() - t0:.0f}s")
 
     snapshot = snapshot_mlp_weights(model)
+    n_layers = len(decoder_layers(model))
+    pruned_layers = set(range(args.skip_layers, n_layers))
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     new_file = not out.exists()
@@ -89,7 +95,8 @@ def main() -> None:
     def record(criterion, block, sparsity, layout, kept, t0):
         ppl = perplexity(model, eval_chunks, args.batch_size, args.max_windows)
         row = dict(model=args.model, criterion=criterion, block_size=block, sparsity=sparsity,
-                   layout=layout, ppl=ppl, kept_fraction=kept, n_windows=n_windows,
+                   layout=layout, skip_layers=args.skip_layers, ppl=ppl, kept_fraction=kept,
+                   n_windows=n_windows,
                    seq_len=args.seq_len, seconds=round(time.time() - t0, 1), gpu=gpu)
         writer.writerow(row)
         f.flush()
@@ -112,7 +119,7 @@ def main() -> None:
         t0 = time.time()
         restore_mlp_weights(model, snapshot)
         info = prune_hf_mlps_in_place(model, criterion, block, sp, shared=(layout == "shared"),
-                                      stats=stats, seed=args.seed)
+                                      stats=stats, seed=args.seed, layers=pruned_layers)
         record(criterion, block, sp, layout, info["kept_fraction"], t0)
 
     f.close()
