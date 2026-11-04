@@ -1,0 +1,17 @@
+# Loop-structure experiment for blocksparse_tma (H100): at sparsity 0 the kernel is a
+# dense GEMM through the TMA path and runs at ~430-455 TF/s where Triton dense runs at
+# 655-740. Run three single-op passes over this config into separate CSVs:
+#   SPARTAN_TMA_PREFETCH=0  (index loaded in-iteration, the first version)
+#   default                 (index prefetched one iteration ahead by hand)
+#   SPARTAN_TMA_DENSE_INDEX=1 (no index load at all; sparsity-0 rows only)
+# If the dense-index pass reaches Triton dense's rate, the indirect coordinate load is
+# the cost and the fix is pipelining the index; if it does not, the loop/tile structure
+# (TILE_N <= block, short per-program K loops, sub-tile re-reads of X) is.
+shapes:
+  - { name: qwen3_1p7b_gate_up, K: 2048, N: 6144 }
+  - { name: qwen3_1p7b_down, K: 6144, N: 2048 }
+M: [4096, 16384]
+sparsity: [0.0]
+block_size: [64, 128]
+dtype: [bf16]
+seed: 0

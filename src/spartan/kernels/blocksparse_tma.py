@@ -41,6 +41,9 @@ import torch
 from spartan.kernels.blocksparse_v2 import BSRIndex
 
 DECODE_M = 16
+# Loop-structure switches for the experiment (read once per process, see the kernel):
+PREFETCH_INDEX = os.environ.get("SPARTAN_TMA_PREFETCH", "1") == "1"
+DENSE_INDEX = os.environ.get("SPARTAN_TMA_DENSE_INDEX", "0") == "1"  # sparsity-0 diagnostic only
 _triton_mod = None
 
 
@@ -69,6 +72,7 @@ def _triton():
         BS: tl.constexpr,
         TILE_M: tl.constexpr, TILE_N: tl.constexpr, TILE_K: tl.constexpr,
         GROUP_M: tl.constexpr,
+        PREFETCH_INDEX: tl.constexpr, DENSE_INDEX: tl.constexpr,
     ):
         SUB: tl.constexpr = BS // TILE_N      # output sub-tiles per block-row of W
         KSUB: tl.constexpr = BS // TILE_K     # boxes along K per kept block
@@ -102,13 +106,27 @@ def _triton():
         end = tl.load(PTR + r + 1)
 
         acc = tl.zeros((TILE_M, TILE_N), dtype=tl.float32)
+        # Loop-structure experiment (kernel-notes, TMA entry). The TMA coordinates of
+        # iteration `slot` depend on a scalar index load in the same iteration, which
+        # is what the software pipeliner has to hide. PREFETCH_INDEX loads the next
+        # slot's index one iteration ahead by hand; DENSE_INDEX drops the index load
+        # altogether (valid only when the layout is all ones: the sparsity-0 ceiling
+        # with and without the indirect load).
+        j = tl.load(IDX + start, mask=start < end, other=0)
         for slot in range(start, end):
-            j = tl.load(IDX + slot)
-            off_k = j * BS
+            if DENSE_INDEX:
+                off_k = (slot - start) * BS
+            elif PREFETCH_INDEX:
+                j_next = tl.load(IDX + slot + 1, mask=slot + 1 < end, other=0)
+                off_k = j * BS
+            else:
+                off_k = tl.load(IDX + slot) * BS
             for kk in tl.static_range(KSUB):
                 a = x_desc.load([off_m, off_k + kk * TILE_K])
                 b = w_desc.load([off_n, off_k + kk * TILE_K])
                 acc = tl.dot(a, b.T, acc)
+            if PREFETCH_INDEX and not DENSE_INDEX:
+                j = j_next
 
         y_desc.store([off_m, off_n], acc.to(dtype))
 
@@ -198,9 +216,11 @@ def dense_times_blocksparse_weight(x: torch.Tensor, w: torch.Tensor, index: Weig
         out = torch.empty((M, N), dtype=x.dtype, device=x.device)
     t = _triton()
     grid = lambda meta: (t.triton.cdiv(M, meta["TILE_M"]) * index.n_rows * (bs // meta["TILE_N"]),)
+    if DENSE_INDEX and int(index.layout.sum()) != index.layout.numel():
+        raise ValueError("SPARTAN_TMA_DENSE_INDEX=1 is a sparsity-0 diagnostic; the layout is not all ones")
     t.kernel[grid](
         x, w, out, index.by_row.ptr, index.by_row.idx,
         M, N, K, index.n_rows,
-        BS=bs,
+        BS=bs, PREFETCH_INDEX=PREFETCH_INDEX, DENSE_INDEX=DENSE_INDEX,
     )
     return out
