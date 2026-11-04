@@ -182,7 +182,7 @@ def block_scores(weight, criterion, block_size, *, act_norms=None, grad=None, ge
 
 
 def mlp_layouts(gate_w, up_w, down_w, criterion, block_size, sparsity, *, shared=True,
-                layer_stats=None, layer_grads=None, generator=None):
+                layer_stats=None, layer_grads=None, generator=None, selection="matrix"):
     """Layouts (gate, up, down) for one MLP from its three weights and a criterion.
 
     shared=True derives one gate/up layout from the two projections' combined
@@ -198,11 +198,12 @@ def mlp_layouts(gate_w, up_w, down_w, criterion, block_size, sparsity, *, shared
     sd = block_scores(down_w, criterion, block_size, act_norms=norms_down,
                       grad=g.get("down_proj"), generator=generator)
     if shared:
-        gu = shared_gate_up_layout(sg.cpu(), su.cpu(), sparsity)
+        gu = shared_gate_up_layout(sg.cpu(), su.cpu(), sparsity, selection)
         gate_l = up_l = gu
     else:
-        gate_l, up_l = layout_from_scores(sg.cpu(), sparsity), layout_from_scores(su.cpu(), sparsity)
-    return gate_l, up_l, layout_from_scores(sd.cpu(), sparsity)
+        gate_l = layout_from_scores(sg.cpu(), sparsity, selection)
+        up_l = layout_from_scores(su.cpu(), sparsity, selection)
+    return gate_l, up_l, layout_from_scores(sd.cpu(), sparsity, selection)
 
 
 def _layer_generator(seed: int, layer_idx: int) -> torch.Generator:
@@ -229,7 +230,7 @@ def restore_mlp_weights(model, snapshot: dict[str, torch.Tensor]) -> None:
 @torch.no_grad()
 def prune_hf_mlps_in_place(model, criterion, block_size, sparsity, *, shared=True,
                            stats: CalibStats | None = None, seed: int = 0,
-                           layers: set[int] | None = None) -> dict:
+                           layers: set[int] | None = None, selection: str = "matrix") -> dict:
     """Zero the dropped blocks of every MLP weight in place. Returns kept-parameter stats.
 
     `layers` restricts pruning to those decoder-layer indices (ablation studies);
@@ -245,7 +246,7 @@ def prune_hf_mlps_in_place(model, criterion, block_size, sparsity, *, shared=Tru
             *ws, criterion, block_size, sparsity, shared=shared,
             layer_stats=stats.act_norms.get(i) if stats else None,
             layer_grads=stats.grads.get(i) if stats else None,
-            generator=_layer_generator(seed, i),
+            generator=_layer_generator(seed, i), selection=selection,
         )
         for w, lay in zip(ws, layouts):
             w.mul_(layout_to_mask(lay, block_size).to(w.device, w.dtype))

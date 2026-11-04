@@ -36,7 +36,7 @@ from spartan.models.patch import (
     snapshot_mlp_weights,
 )
 
-FIELDS = ["model", "criterion", "block_size", "sparsity", "layout", "skip_layers", "ppl",
+FIELDS = ["model", "criterion", "block_size", "sparsity", "layout", "selection", "skip_layers", "ppl",
           "kept_fraction", "n_windows", "seq_len", "seconds", "gpu"]
 
 
@@ -57,6 +57,8 @@ def main() -> None:
     p.add_argument("--no-unstructured", action="store_true")
     p.add_argument("--out", default="results/prune_eval.csv")
     p.add_argument("--quick", action="store_true", help="tiny grid + 8 eval windows")
+    p.add_argument("--selection", nargs="+", default=["matrix"], choices=["matrix", "row"],
+                   help="top-k over the whole matrix, or per block-row (Wanda's per-output group)")
     p.add_argument("--skip-layers", type=int, default=0,
                    help="leave the first N decoder layers dense (massive-activation layers; "
                         "the per-layer ablation showed layers 0 and 2 alone collapse the model)")
@@ -92,10 +94,11 @@ def main() -> None:
     if new_file:
         writer.writeheader()
 
-    def record(criterion, block, sparsity, layout, kept, t0):
+    def record(criterion, block, sparsity, layout, kept, t0, selection="none"):
         ppl = perplexity(model, eval_chunks, args.batch_size, args.max_windows)
         row = dict(model=args.model, criterion=criterion, block_size=block, sparsity=sparsity,
-                   layout=layout, skip_layers=args.skip_layers, ppl=ppl, kept_fraction=kept,
+                   layout=layout, selection=selection, skip_layers=args.skip_layers, ppl=ppl,
+                   kept_fraction=kept,
                    n_windows=n_windows,
                    seq_len=args.seq_len, seconds=round(time.time() - t0, 1), gpu=gpu)
         writer.writerow(row)
@@ -113,14 +116,15 @@ def main() -> None:
             info = prune_unstructured_wanda_in_place(model, sp, stats)
             record("wanda_unstructured", 1, sp, "none", info["kept_fraction"], t0)
 
-    for criterion, block, sp, layout in itertools.product(
-        args.criteria, args.blocks, args.sparsities, args.layouts
+    for criterion, block, sp, layout, selection in itertools.product(
+        args.criteria, args.blocks, args.sparsities, args.layouts, args.selection
     ):
         t0 = time.time()
         restore_mlp_weights(model, snapshot)
         info = prune_hf_mlps_in_place(model, criterion, block, sp, shared=(layout == "shared"),
-                                      stats=stats, seed=args.seed, layers=pruned_layers)
-        record(criterion, block, sp, layout, info["kept_fraction"], t0)
+                                      stats=stats, seed=args.seed, layers=pruned_layers,
+                                      selection=selection)
+        record(criterion, block, sp, layout, info["kept_fraction"], t0, selection)
 
     f.close()
     print(f"appended to {out}")

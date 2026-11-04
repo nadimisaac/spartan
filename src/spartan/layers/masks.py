@@ -119,8 +119,16 @@ def layout_to_mask(layout: torch.Tensor, block_size: int) -> torch.Tensor:
 # ----------------------------------------------------------------------------------
 
 
-def layout_from_scores(scores: torch.Tensor, sparsity: float) -> torch.Tensor:
+def layout_from_scores(scores: torch.Tensor, sparsity: float, selection: str = "matrix") -> torch.Tensor:
     """Keep exactly the round((1 - sparsity) * numel) highest-scoring blocks.
+
+    selection="matrix": one top-k over all blocks (default, see below).
+    selection="row": a top-k per block-row, each row keeping round((1-s) * cols)
+    blocks. This is Wanda's "per-output" comparison group at block granularity
+    (the paper shows per-layer comparison is far worse than per-output for LLMs),
+    and it gives every block-row the same block count, which balances the kernel's
+    grid. First measured 2026-11-04: with per-matrix selection, 50% block pruning
+    of Qwen3-1.7B collapsed to ppl 1e4-1e8 for every criterion.
 
     Returns an int64 {0,1} layout with the same shape as `scores`. Unlike
     generate_block_layout this is exact, not Bernoulli: every criterion in the
@@ -143,6 +151,15 @@ def layout_from_scores(scores: torch.Tensor, sparsity: float) -> torch.Tensor:
         raise ValueError(f"sparsity must be in [0, 1], got {sparsity}")
     if scores.dim() != 2:
         raise ValueError(f"scores must be 2-D (row_blocks, col_blocks), got {tuple(scores.shape)}")
+    if selection == "row":
+        rows, cols = scores.shape
+        k = int(round((1.0 - sparsity) * cols))
+        order = torch.argsort(scores.detach().to(torch.float32), dim=1, descending=True, stable=True)
+        layout = torch.zeros((rows, cols), dtype=torch.int64, device=scores.device)
+        layout.scatter_(1, order[:, :k], 1)
+        return layout
+    if selection != "matrix":
+        raise ValueError(f"selection must be 'matrix' or 'row', got {selection!r}")
     n = scores.numel()
     k = int(round((1.0 - sparsity) * n))
     flat = scores.detach().to(torch.float32).flatten()
@@ -236,7 +253,7 @@ def block_saliency(weight: torch.Tensor, grad: torch.Tensor, block_size: int) ->
 
 
 def shared_gate_up_layout(
-    gate_scores: torch.Tensor, up_scores: torch.Tensor, sparsity: float
+    gate_scores: torch.Tensor, up_scores: torch.Tensor, sparsity: float, selection: str = "matrix"
 ) -> torch.Tensor:
     """One layout for both SwiGLU input projections, from per-matrix-normalized summed scores.
 
@@ -267,4 +284,4 @@ def shared_gate_up_layout(
         mean = s.mean()
         return s / mean if mean > 0 else s
 
-    return layout_from_scores(_normalized(gate_scores) + _normalized(up_scores), sparsity)
+    return layout_from_scores(_normalized(gate_scores) + _normalized(up_scores), sparsity, selection)
