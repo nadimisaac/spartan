@@ -10,8 +10,9 @@ build/
 .pytest_cache/
 .ruff_cache/
 
-# Experiment outputs
-results/
+# Experiment outputs (CSV results are versioned)
+results/*
+!results/*.csv
 wandb/
 outputs/
 *.ckpt
@@ -21,3 +22,7 @@ outputs/
 .DS_Store
 .idea/
 .vscode/
+
+# RunPod state (scripts/gpu.py)
+.gpu/
+.gpu-runs/

@@ -8,6 +8,10 @@ Usage (GPU box):
     python -m spartan.bench.gemm_bench --config configs/bench/kernel_sweep.yaml \
         --ops torch_dense triton_dense --out results/kernel_sweep.csv
 
+Rows are appended to the CSV as they finish and a rerun skips cells already
+present, so an interrupted sweep resumes. Each row also records the autotune
+config the kernel settled on.
+
 Each measured cell records median latency (triton.testing.do_bench: warmup,
 CUDA events, median of many reps), achieved TFLOP/s on *useful* FLOPs
 (2*M*K*N*(1-sparsity)), and effective GB/s against the ideal minimum traffic
@@ -146,6 +150,38 @@ def effective_gbps(case: BenchCase, ms: float) -> float:
     return ideal_bytes / (ms * 1e-3) / 1e9
 
 
+def best_config(name: str) -> str:
+    """The autotune config the last launch of op `name` settled on, as a short string."""
+    try:
+        if name == "triton_dense":
+            from spartan.kernels import dense_matmul
+            cfg = dense_matmul.matmul_kernel.best_config
+        elif name == "tillet_dds":
+            from spartan.kernels import blocksparse_tillet
+            cfg = blocksparse_tillet._dsd_kernel.best_config
+        elif name == "blocksparse_v2":
+            from spartan.kernels import blocksparse_v2
+            cfg = blocksparse_v2._triton().dense_times_bsr.best_config
+        else:
+            return ""
+        return str(cfg).replace(", ", ",").replace(": ", "=")
+    except Exception:
+        return ""
+
+
+def _done_keys(path: Path) -> set[tuple]:
+    """Cells already in the CSV, so an interrupted sweep resumes instead of restarting."""
+    if not path.exists():
+        return set()
+    with path.open(newline="") as f:
+        return {(r["shape_name"], int(r["M"]), float(r["sparsity"]), int(r["block_size"]), r["dtype"], r["op"])
+                for r in csv.DictReader(f)}
+
+
+FIELDS = ["shape_name", "M", "K", "N", "sparsity", "block_size", "dtype", "seed", "op", "gpu",
+          "ms", "tflops", "eff_gbps", "autotune_config", "error"]
+
+
 def run(config_path: str, op_names: list[str], out_path: str) -> None:
     import triton.testing  # lazy: GPU box only
 
@@ -156,30 +192,40 @@ def run(config_path: str, op_names: list[str], out_path: str) -> None:
             cfg["shapes"], cfg["M"], cfg["sparsity"], cfg["block_size"], cfg["dtype"]
         )
     ]
+    for name in op_names:
+        if name not in OPS:
+            raise SystemExit(f"unknown op {name!r}; registered: {sorted(OPS)}")
     device_name = torch.cuda.get_device_name(0)
-    rows = []
-    for case in cases:
-        for name in op_names:
-            if name not in OPS:
-                raise SystemExit(f"unknown op {name!r}; registered: {sorted(OPS)}")
-            try:
-                fn = OPS[name](case)
-                ms = triton.testing.do_bench(fn)
-                row = {**asdict(case), "op": name, "gpu": device_name, "ms": ms,
-                       "tflops": useful_tflops(case, ms), "eff_gbps": effective_gbps(case, ms)}
-            except Exception as e:  # record failures (e.g. OOM at M=16k) instead of dying
-                row = {**asdict(case), "op": name, "gpu": device_name, "ms": float("nan"),
-                       "tflops": float("nan"), "eff_gbps": float("nan"), "error": repr(e)}
-            rows.append(row)
-            print(json.dumps(row))
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = sorted({k for r in rows for k in r})
-    with out.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-    print(f"wrote {len(rows)} rows -> {out}")
+    done = _done_keys(out)
+    new_file = not out.exists()
+    n = 0
+    with out.open("a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=FIELDS)
+        if new_file:
+            writer.writeheader()
+        for case in cases:
+            for name in op_names:
+                key = (case.shape_name, case.M, case.sparsity, case.block_size, case.dtype, name)
+                if key in done:
+                    continue
+                try:
+                    fn = OPS[name](case)
+                    ms = triton.testing.do_bench(fn)
+                    row = {**asdict(case), "op": name, "gpu": device_name, "ms": ms,
+                           "tflops": useful_tflops(case, ms), "eff_gbps": effective_gbps(case, ms),
+                           "autotune_config": best_config(name), "error": ""}
+                except Exception as e:  # record failures (e.g. OOM at M=16k) instead of dying
+                    row = {**asdict(case), "op": name, "gpu": device_name, "ms": float("nan"),
+                           "tflops": float("nan"), "eff_gbps": float("nan"), "autotune_config": "",
+                           "error": repr(e)[:300]}
+                    torch.cuda.empty_cache()
+                writer.writerow(row)
+                f.flush()  # every row lands on disk: a killed run keeps its results
+                n += 1
+                print(json.dumps(row))
+    print(f"wrote {n} new rows -> {out} ({len(done)} were already there)")
 
 
 def main() -> None:

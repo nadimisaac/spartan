@@ -172,6 +172,7 @@ def _triton():
 
     import inspect
     import itertools
+    import os
     import types
 
     import triton
@@ -393,18 +394,32 @@ def _triton():
     if "cache_results" in inspect.signature(triton.runtime.autotuner.Autotuner.__init__).parameters:
         autotune_kwargs["cache_results"] = True  # restored from the de-tuning bug
 
+    # Single-config mode for compile debugging and A/B timing:
+    #   SPARTAN_V2_CONFIG="TILE_M=64,TILE_N=64,TILE_K=64,SPLIT_K=1,GROUP_M=8,num_warps=4,num_stages=3"
+    #   SPARTAN_V2_SDD_CONFIG="TILE_M=64,TILE_I=64,TILE_J=64,num_warps=4,num_stages=3"
+    # Pinned configs skip the filter, so TILE_N/TILE_I must respect the block size.
+    def _pinned(env_name):
+        raw = os.environ.get(env_name)
+        if not raw:
+            return None
+        kv = dict(item.split("=") for item in raw.split(","))
+        nw, ns = int(kv.pop("num_warps", 4)), int(kv.pop("num_stages", 3))
+        return [triton.Config({k: int(v) for k, v in kv.items()}, num_warps=nw, num_stages=ns)]
+
+    pinned = _pinned("SPARTAN_V2_CONFIG")
     dense_times_bsr = triton.autotune(
-        configs=_dxs_configs(),
+        configs=pinned or _dxs_configs(),
         key=["M", "RI", "LEN_MAX", "BS", "ATOMIC"],
-        prune_configs_by={"early_config_prune": _dxs_prune},
+        prune_configs_by=None if pinned else {"early_config_prune": _dxs_prune},
         reset_to_zero=["OUT"],  # atomic path accumulates; keep tuning runs honest
         **autotune_kwargs,
     )(_dense_times_bsr_kernel)
 
+    pinned_sdd = _pinned("SPARTAN_V2_SDD_CONFIG")
     bsr_from_dense = triton.autotune(
-        configs=_sdd_configs(),
+        configs=pinned_sdd or _sdd_configs(),
         key=["M", "RI", "BS"],
-        prune_configs_by={"early_config_prune": _sdd_prune},
+        prune_configs_by=None if pinned_sdd else {"early_config_prune": _sdd_prune},
         **autotune_kwargs,
     )(_bsr_from_dense_kernel)
 
