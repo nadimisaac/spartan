@@ -1,17 +1,9 @@
-"""Executable spec for layers/masks.py.
-
-Every test is marked xfail(raises=NotImplementedError): while the stub raises,
-the suite is green; once you implement, passing tests show as XPASS and any
-*wrong* implementation fails loudly (an AssertionError is not an expected
-failure). When everything passes, delete the pytestmark line.
-"""
+"""Executable spec for layers/masks.py: seeded random layouts and their element masks."""
 
 import pytest
 import torch
 
 from spartan.layers.masks import generate_block_layout, layout_to_mask
-
-pytestmark = pytest.mark.xfail(raises=NotImplementedError, reason="hand-implementation pending")
 
 
 def test_layout_shape_and_dtype():
