@@ -1,0 +1,5 @@
+model,criterion,block_size,sparsity,layout,selection,reconstruct,skip_layers,ppl,kept_fraction,n_windows,seq_len,seconds,gpu
+Qwen/Qwen3-1.7B,dense,0,0.0,none,none,sequential,3,16.776828552636122,1.0,32,2048,0.8,NVIDIA H100 80GB HBM3
+Qwen/Qwen3-1.7B,wanda_unstructured,1,0.5,none,none,sequential,3,22.988618494936222,0.5,32,2048,1.1,NVIDIA H100 80GB HBM3
+Qwen/Qwen3-1.7B,wanda,16,0.5,shared,matrix,sequential,3,77.09762286510968,0.5,32,2048,54.2,NVIDIA H100 80GB HBM3
+Qwen/Qwen3-1.7B,wanda,64,0.5,shared,matrix,sequential,3,97.62692567477752,0.5,32,2048,29.6,NVIDIA H100 80GB HBM3
