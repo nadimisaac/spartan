@@ -19,7 +19,7 @@ def load_text(source: str = "wikitext2", split: str = "test", n_docs: int | None
     from datasets import load_dataset  # lazy: research extra
 
     if source == "wikitext2":
-        ds = load_dataset("wikitext", "wikitext-2-raw-v1", split=split)
+        ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split=split)
         return "\n\n".join(ds["text"])
     if source == "fineweb-edu":
         ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train",
