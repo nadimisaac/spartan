@@ -189,6 +189,7 @@ def _triton():
         BS: tl.constexpr, ATOMIC: tl.constexpr,
         TILE_M: tl.constexpr, TILE_N: tl.constexpr, TILE_K: tl.constexpr,
         GROUP_M: tl.constexpr, SPLIT_K: tl.constexpr,
+        PREFETCH_INDEX: tl.constexpr,
     ):
         # out[m, r*BS + i] = sum over kept blocks (r, j_blk) of A[m, j_blk*BS + jj] * S_blk[i, jj]
         SUB: tl.constexpr = BS // TILE_N  # output sub-tiles per block-row
@@ -229,13 +230,26 @@ def _triton():
         a_rows = A + offs_m[:, None].to(tl.int64) * stride_am
 
         acc = tl.zeros((TILE_M, TILE_N), dtype=tl.float32)
+        # The A and S addresses of a K step depend on the index vectors loaded in that
+        # step, and the pipeliner does not pull those loads forward (measured on the
+        # TMA kernel, kernel-notes 2026-11-04). PREFETCH_INDEX loads the next step's
+        # index vectors one iteration ahead and carries them.
+        offs_ck = k_begin + tl.arange(0, TILE_K)
+        mask_k = offs_ck < k_end
+        j_blk = tl.load(IDX + start + offs_ck // BS, mask=mask_k, other=0)
+        b_id = tl.load(BID + start + offs_ck // BS, mask=mask_k, other=0)
         for ck0 in range(k_begin, k_end, TILE_K):
             offs_ck = ck0 + tl.arange(0, TILE_K)
             mask_k = offs_ck < k_end
-            slot = offs_ck // BS
             jj = offs_ck % BS
-            j_blk = tl.load(IDX + start + slot, mask=mask_k, other=0)
-            b_id = tl.load(BID + start + slot, mask=mask_k, other=0)
+            if PREFETCH_INDEX:
+                offs_nk = offs_ck + TILE_K
+                mask_nk = offs_nk < k_end
+                j_next = tl.load(IDX + start + offs_nk // BS, mask=mask_nk, other=0)
+                b_next = tl.load(BID + start + offs_nk // BS, mask=mask_nk, other=0)
+            else:
+                j_blk = tl.load(IDX + start + offs_ck // BS, mask=mask_k, other=0)
+                b_id = tl.load(BID + start + offs_ck // BS, mask=mask_k, other=0)
             a_cols = j_blk * BS + jj
             a = tl.load(
                 a_rows + a_cols[None, :] * stride_aj,
@@ -247,6 +261,9 @@ def _triton():
             )
             s = tl.load(s_ptrs, mask=mask_k[:, None], other=0.0)
             acc = tl.dot(a, s, acc)
+            if PREFETCH_INDEX:
+                j_blk = j_next
+                b_id = b_next
 
         out_ptrs = (
             OUT + offs_m[:, None].to(tl.int64) * stride_om
@@ -450,6 +467,10 @@ DECODE_M = 16  # at or below this many rows the forward is a weight stream (deco
 # and split-K is what fills the machine below that. "auto" applies that rule.
 DECODE_MODE = __import__("os").environ.get("SPARTAN_V2_DECODE", "auto")  # auto|direct|atomic
 DECODE_PROGRAMS_PER_SM = 2
+# Index prefetch in the forward kernel: "1" = when the block-rows keep >= 8 blocks on
+# average (short loops do not amortize the extra masked loads), "always", "0" = never.
+PREFETCH_INDEX = __import__("os").environ.get("SPARTAN_V2_PREFETCH", "1")
+PREFETCH_MIN_BLOCKS_PER_ROW = 8
 _sm_count_cache: dict = {}
 
 
@@ -492,13 +513,19 @@ def dense_times_bsr(A, vals, index: BSRIndex, s_i, s_j, out, block, backend="tri
         t.triton.cdiv(M, meta["TILE_M"]) * index.n_rows * (block // meta["TILE_N"]),
         Z * meta["SPLIT_K"],
     )
+    if PREFETCH_INDEX == "always":
+        prefetch = True
+    elif PREFETCH_INDEX == "1":
+        prefetch = index.nnz >= PREFETCH_MIN_BLOCKS_PER_ROW * index.n_rows
+    else:
+        prefetch = False
     t.dense_times_bsr[grid](
         A, vals, target, index.ptr, index.idx, index.bid,
         M, index.n_rows, index.max_nnz * block,
         A.stride(0), A.stride(1), A.stride(2),
         vals.stride(0), s_i, s_j,
         target.stride(0), target.stride(1), target.stride(2),
-        BS=block, ATOMIC=atomic,
+        BS=block, ATOMIC=atomic, PREFETCH_INDEX=prefetch,
     )
     if atomic:
         out.copy_(target)
