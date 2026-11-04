@@ -1,3 +1,2 @@
-"""Minimal timing loop, CUDA-event timing, metadata-validated checkpoints (the
-checkpoint bug). Not yet implemented: plan §12, work item 8.
-"""
+"""Timing loop support: CUDA-event step/MLP timing (timing.py) and metadata-validated
+checkpoints (checkpoint.py). The loop itself is scripts/train_timing.py."""
