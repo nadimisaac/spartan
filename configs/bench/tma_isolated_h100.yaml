@@ -1,0 +1,14 @@
+# Single-op passes for the TMA experiment (H100): the 4-op sweep measures the sparse
+# kernels right after other ops and has shown 1.8x inflated cells at M=4096 (kernel-notes,
+# "measurement hazard on H100"); the M-scaling probe measured the same v2 cell at
+# 0.164 ms where the 4-op sweep gave 0.291. Run each op alone into its own CSV:
+#   for op in torch_dense triton_dense blocksparse_v2 blocksparse_tma; do
+#     gemm_bench --config this --ops $op --out results/tma_isolated_h100_$op.csv; done
+shapes:
+  - { name: qwen3_1p7b_gate_up, K: 2048, N: 6144 }
+  - { name: qwen3_1p7b_down, K: 6144, N: 2048 }
+M: [2048, 4096, 8192, 16384]
+sparsity: [0.5, 0.8]
+block_size: [64, 128]
+dtype: [bf16]
+seed: 0
