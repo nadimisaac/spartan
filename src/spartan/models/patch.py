@@ -228,10 +228,17 @@ def restore_mlp_weights(model, snapshot: dict[str, torch.Tensor]) -> None:
 
 @torch.no_grad()
 def prune_hf_mlps_in_place(model, criterion, block_size, sparsity, *, shared=True,
-                           stats: CalibStats | None = None, seed: int = 0) -> dict:
-    """Zero the dropped blocks of every MLP weight in place. Returns kept-parameter stats."""
+                           stats: CalibStats | None = None, seed: int = 0,
+                           layers: set[int] | None = None) -> dict:
+    """Zero the dropped blocks of every MLP weight in place. Returns kept-parameter stats.
+
+    `layers` restricts pruning to those decoder-layer indices (ablation studies);
+    the kept fraction is then over the pruned layers only.
+    """
     kept = total = 0
     for i, layer in enumerate(decoder_layers(model)):
+        if layers is not None and i not in layers:
+            continue
         mlp = layer.mlp
         ws = [getattr(mlp, n).weight for n in PROJECTIONS]
         layouts = mlp_layouts(
