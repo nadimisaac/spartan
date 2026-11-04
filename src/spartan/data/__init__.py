@@ -1,3 +1,1 @@
-"""Tokenized calibration / eval / timing-loop data. Not yet implemented: plan §12,
-work items 7-8.
-"""
+"""Text data for the pruning study and the timing loop (text.py)."""

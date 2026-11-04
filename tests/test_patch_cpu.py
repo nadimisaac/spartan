@@ -1,0 +1,109 @@
+"""CPU spec for models/patch.py on a tiny randomly initialized Qwen3."""
+
+import pytest
+import torch
+
+transformers = pytest.importorskip("transformers")
+
+from spartan.models.patch import (  # noqa: E402
+    collect_calibration_stats,
+    decoder_layers,
+    mlp_param_audit,
+    patch_mlps,
+    prune_hf_mlps_in_place,
+    prune_unstructured_wanda_in_place,
+    restore_mlp_weights,
+    set_model_layouts,
+    snapshot_mlp_weights,
+    sparsify_model,
+)
+
+H, INTER, BS = 64, 96, 16
+
+
+def _tiny_qwen3():
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    torch.manual_seed(0)
+    cfg = Qwen3Config(hidden_size=H, intermediate_size=INTER, num_hidden_layers=2, num_attention_heads=4,
+                      num_key_value_heads=2, head_dim=16, vocab_size=256, max_position_embeddings=64)
+    return Qwen3ForCausalLM(cfg).eval()
+
+
+def _tokens(n=3, t=16):
+    return torch.randint(0, 256, (n, t), generator=torch.Generator().manual_seed(1))
+
+
+def test_patch_at_zero_sparsity_matches_unpatched_before_and_after_sparsify():
+    model = _tiny_qwen3()
+    x = _tokens()
+    with torch.no_grad():
+        ref = model(input_ids=x).logits
+    mlps = patch_mlps(model, "io_aware", block_size=BS, sparsity=0.0, seed=0, backend="torch")
+    assert len(mlps) == 2 and type(decoder_layers(model)[0].mlp).__name__ == "SwiGLUMLP"
+    with torch.no_grad():
+        torch.testing.assert_close(model(input_ids=x).logits, ref, rtol=1e-4, atol=1e-4)
+    assert sparsify_model(model) == 2
+    with torch.no_grad():
+        torch.testing.assert_close(model(input_ids=x).logits, ref, rtol=1e-4, atol=1e-4)
+    audit = mlp_param_audit(model)
+    assert audit["mlp_kept_fraction"] == 1.0 and audit["mlp_params"] == 2 * 3 * H * INTER
+
+
+def test_patch_seeds_differ_per_layer_and_gate_up_shared():
+    model = _tiny_qwen3()
+    patch_mlps(model, "io_aware", block_size=BS, sparsity=0.5, seed=5, backend="torch")
+    l0, l1 = (layer.mlp for layer in decoder_layers(model))
+    assert torch.equal(l0.gate_proj.layout, l0.up_proj.layout)
+    assert not torch.equal(l0.gate_proj.layout, l1.gate_proj.layout)
+    assert l1.gate_proj.seed == 5 + 3 and l1.down_proj.seed == 5 + 3 + 2
+
+
+def test_calibration_stats_shapes_and_grads():
+    model = _tiny_qwen3()
+    stats = collect_calibration_stats(model, [_tokens(), _tokens()], need_grads=True)
+    assert stats.n_tokens == 2 * 3 * 16
+    assert stats.act_norms[0]["mlp_in"].shape == (H,) and stats.act_norms[0]["down_in"].shape == (INTER,)
+    assert stats.grads[1]["gate_proj"].shape == (INTER, H) and stats.grads[1]["down_proj"].shape == (H, INTER)
+    assert all(p.grad is None for p in model.parameters())
+    assert all(p.requires_grad for p in model.parameters())  # restored
+
+
+@pytest.mark.parametrize("criterion", ["random", "magnitude", "wanda", "saliency"])
+def test_prune_in_place_keeps_exact_fraction_and_restores(criterion):
+    model = _tiny_qwen3()
+    stats = collect_calibration_stats(model, [_tokens()], need_grads=(criterion == "saliency"))
+    snap = snapshot_mlp_weights(model)
+    info = prune_hf_mlps_in_place(model, criterion, BS, 0.5, shared=True, stats=stats, seed=0)
+    assert info["kept_fraction"] == pytest.approx(0.5, abs=0.02)
+    mlp = decoder_layers(model)[0].mlp
+    # shared gate/up: identical zero pattern at block level
+    gz = (mlp.gate_proj.weight.view(INTER // BS, BS, H // BS, BS).abs().sum((1, 3)) == 0)
+    uz = (mlp.up_proj.weight.view(INTER // BS, BS, H // BS, BS).abs().sum((1, 3)) == 0)
+    assert torch.equal(gz, uz) and gz.sum() == pytest.approx(gz.numel() / 2, abs=1)
+    restore_mlp_weights(model, snap)
+    for n, w in snap.items():
+        assert torch.equal(dict(model.named_parameters())[n], w)
+
+
+def test_unstructured_wanda_prunes_per_row():
+    model = _tiny_qwen3()
+    stats = collect_calibration_stats(model, [_tokens()])
+    prune_unstructured_wanda_in_place(model, 0.25, stats)
+    w = decoder_layers(model)[0].mlp.gate_proj.weight
+    zeros_per_row = (w == 0).sum(1)
+    assert torch.all(zeros_per_row == round(0.25 * H))
+
+
+def test_set_model_layouts_then_sparsify_matches_in_place_pruning():
+    model_a = _tiny_qwen3()
+    model_b = _tiny_qwen3()  # same seed -> same weights
+    x = _tokens()
+    prune_hf_mlps_in_place(model_a, "magnitude", BS, 0.5, shared=True)
+    patch_mlps(model_b, "io_aware", block_size=BS, sparsity=0.5, seed=0, backend="torch")
+    set_model_layouts(model_b, "magnitude", BS, 0.5, shared=True)
+    sparsify_model(model_b)
+    assert decoder_layers(model_b)[0].mlp.gate_proj.layout_kind == "magnitude"
+    with torch.no_grad():
+        torch.testing.assert_close(model_b(input_ids=x).logits, model_a(input_ids=x).logits,
+                                   rtol=1e-4, atol=1e-4)
