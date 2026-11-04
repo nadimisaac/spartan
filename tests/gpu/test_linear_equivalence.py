@@ -1,29 +1,25 @@
 """Executable spec for the four linear implementations (design principle #4:
-all four must agree numerically given the same weights and mask).
-
-xfail(raises=NotImplementedError) until you implement layers/linear.py; wrong
-implementations fail loudly. Delete the xfail mark once everything passes.
+all four must agree numerically given the same weights and mask). The same checks
+run on CPU through the torch backends in tests/test_layers_cpu.py; here the Triton
+kernels are in the loop. Parametrized over both block-sparse kernels.
 """
 
 import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
-pytestmark = [
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
-    pytest.mark.xfail(raises=NotImplementedError, reason="hand-implementation pending"),
-]
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 CFG = dict(block_size=64, sparsity=0.5, seed=11)
 K, N, M = 512, 256, 128
 
 
-def _build_all():
+def _build_all(kernel="v2"):
     from spartan.layers.linear import build_linear
 
     dense = build_linear("dense", K, N, device="cuda", dtype=torch.float16)
     others = {
-        impl: build_linear(impl, K, N, device="cuda", dtype=torch.float16, **CFG)
+        impl: build_linear(impl, K, N, device="cuda", dtype=torch.float16, kernel=kernel, **CFG)
         for impl in ("triton_dense", "masked", "io_aware")
     }
     with torch.no_grad():
@@ -47,8 +43,9 @@ def test_triton_dense_matches_dense():
     )
 
 
-def test_masked_and_io_aware_match_masked_reference():
-    dense, others = _build_all()
+@pytest.mark.parametrize("kernel", ["v2", "tillet"])
+def test_masked_and_io_aware_match_masked_reference(kernel):
+    dense, others = _build_all(kernel)
     x = torch.randn((M, K), device="cuda", dtype=torch.float16)
     ref = torch.nn.functional.linear(x, dense.weight * _mask_like(others["masked"])).float()
 
@@ -60,8 +57,9 @@ def test_masked_and_io_aware_match_masked_reference():
     torch.testing.assert_close(io(x).float(), ref, rtol=2e-2, atol=2e-2)  # post-sparsify
 
 
-def test_input_grads_agree():
-    dense, others = _build_all()
+@pytest.mark.parametrize("kernel", ["v2", "tillet"])
+def test_input_grads_agree(kernel):
+    dense, others = _build_all(kernel)
     mask = _mask_like(others["masked"])
 
     x_ref = torch.randn((M, K), device="cuda", dtype=torch.float16, requires_grad=True)
@@ -76,15 +74,16 @@ def test_input_grads_agree():
         torch.testing.assert_close(x.grad.float(), x_ref.grad.float(), rtol=2e-2, atol=2e-2)
 
 
-def test_io_aware_checkpoint_round_trip():
+@pytest.mark.parametrize("kernel", ["v2", "tillet"])
+def test_io_aware_checkpoint_round_trip(kernel):
     from spartan.layers.linear import build_linear
 
-    a = build_linear("io_aware", K, N, device="cuda", dtype=torch.float16, **CFG)
+    a = build_linear("io_aware", K, N, device="cuda", dtype=torch.float16, kernel=kernel, **CFG)
     a.sparsify()
     x = torch.randn((M, K), device="cuda", dtype=torch.float16)
     ref = a(x)
 
-    b = build_linear("io_aware", K, N, device="cuda", dtype=torch.float16, **CFG)
+    b = build_linear("io_aware", K, N, device="cuda", dtype=torch.float16, kernel=kernel, **CFG)
     b.load_state_dict(a.state_dict())
     torch.testing.assert_close(b(x).float(), ref.float(), rtol=0.0, atol=0.0)
 
