@@ -1,0 +1,12 @@
+# Tuning iteration 2 probe (H100, 2026-11-04): in the full sweep v2 ran at 175 TF/s at
+# M=4096 but 345 TF/s at M=16384 with the same autotune pick (block 64, 50% sparsity),
+# and Tillet showed the same step. Is the per-FLOP rate a function of M (tail effect,
+# wave quantisation, L2) or an autotune/measurement artefact? Run once autotuned and
+# once with SPARTAN_V2_CONFIG pinned to the M=16384 pick.
+shapes:
+  - { name: qwen3_1p7b_gate_up, K: 2048, N: 6144 }
+M: [2048, 4096, 6144, 8192, 12288, 16384]
+sparsity: [0.5]
+block_size: [64, 128]
+dtype: [bf16]
+seed: 0
