@@ -41,8 +41,13 @@ import torch
 from spartan.kernels.blocksparse_v2 import BSRIndex
 
 DECODE_M = 16
-# Loop-structure switches for the experiment (read once per process, see the kernel):
-PREFETCH_INDEX = os.environ.get("SPARTAN_TMA_PREFETCH", "1") == "1"
+# Loop-structure switches for the experiment (read once per process, see the kernel).
+# SPARTAN_TMA_PREFETCH: 1 = prefetch the block index one iteration ahead when the
+# block-row loop is long enough to amortize it (measured on H100, isolated passes:
+# +10-25% per FLOP at block 128 with >= 16 kept blocks per row, but 10-15% slower on
+# gate/up at 80% sparsity with ~3-6 kept blocks per row); 0 = never; "always" = always.
+PREFETCH_INDEX = os.environ.get("SPARTAN_TMA_PREFETCH", "1")
+PREFETCH_MIN_BLOCKS_PER_ROW = 8
 DENSE_INDEX = os.environ.get("SPARTAN_TMA_DENSE_INDEX", "0") == "1"  # sparsity-0 diagnostic only
 _triton_mod = None
 
@@ -218,9 +223,15 @@ def dense_times_blocksparse_weight(x: torch.Tensor, w: torch.Tensor, index: Weig
     grid = lambda meta: (t.triton.cdiv(M, meta["TILE_M"]) * index.n_rows * (bs // meta["TILE_N"]),)
     if DENSE_INDEX and int(index.layout.sum()) != index.layout.numel():
         raise ValueError("SPARTAN_TMA_DENSE_INDEX=1 is a sparsity-0 diagnostic; the layout is not all ones")
+    if PREFETCH_INDEX == "always":
+        prefetch = True
+    elif PREFETCH_INDEX == "1":
+        prefetch = index.by_row.nnz >= PREFETCH_MIN_BLOCKS_PER_ROW * index.n_rows
+    else:
+        prefetch = False
     t.kernel[grid](
         x, w, out, index.by_row.ptr, index.by_row.idx,
         M, N, K, index.n_rows,
-        BS=bs, PREFETCH_INDEX=PREFETCH_INDEX, DENSE_INDEX=DENSE_INDEX,
+        BS=bs, PREFETCH_INDEX=prefetch, DENSE_INDEX=DENSE_INDEX,
     )
     return out
