@@ -31,6 +31,7 @@ from spartan.models.patch import (
     decoder_layers,
     load_qwen3,
     prune_hf_mlps_in_place,
+    prune_hf_mlps_sequential,
     prune_unstructured_wanda_in_place,
     restore_mlp_weights,
     snapshot_mlp_weights,
@@ -66,6 +67,10 @@ def main() -> None:
     p.add_argument("--reconstruct", action="store_true",
                    help="least-squares refit of kept blocks on calibration Gram matrices "
                         "(block-structured SparseGPT update; see patch.reconstruct_block_rows)")
+    p.add_argument("--sequential", action="store_true",
+                   help="layer-propagated prune-and-refit: each layer's Gram matrices come from "
+                        "the model as pruned so far (patch.prune_hf_mlps_sequential); the "
+                        "reconstruct column records 'sequential'")
     p.add_argument("--skip-layers", type=int, default=0,
                    help="leave the first N decoder layers dense (massive-activation layers; "
                         "the per-layer ablation showed layers 0 and 2 alone collapse the model)")
@@ -83,9 +88,10 @@ def main() -> None:
     need_norms = any(c in ("wanda", "saliency") for c in args.criteria) or not args.no_unstructured
     need_grads = "saliency" in args.criteria
     stats = None
-    if need_norms or args.reconstruct:
+    batches = None
+    if need_norms or args.reconstruct or args.sequential:
         calib_chunks = tokenize_to_chunks(load_text(args.eval_source, "train"), tok, args.seq_len)
-        batches = calibration_batches(calib_chunks, args.nsamples, args.batch_size, args.seed)
+        batches = list(calibration_batches(calib_chunks, args.nsamples, args.batch_size, args.seed))
         t0 = time.time()
         stats = collect_calibration_stats(model, batches, need_grads=need_grads,
                                           need_grams=args.reconstruct)
@@ -111,7 +117,8 @@ def main() -> None:
     def record(criterion, block, sparsity, layout, kept, t0, selection="none"):
         ppl = perplexity(model, eval_chunks, args.batch_size, args.max_windows)
         row = dict(model=args.model, criterion=criterion, block_size=block, sparsity=sparsity,
-                   layout=layout, selection=selection, reconstruct=args.reconstruct,
+                   layout=layout, selection=selection,
+                   reconstruct="sequential" if args.sequential else args.reconstruct,
                    skip_layers=args.skip_layers, ppl=ppl,
                    kept_fraction=kept,
                    n_windows=n_windows,
@@ -136,9 +143,15 @@ def main() -> None:
     ):
         t0 = time.time()
         restore_mlp_weights(model, snapshot)
-        info = prune_hf_mlps_in_place(model, criterion, block, sp, shared=(layout == "shared"),
-                                      stats=stats, seed=args.seed, layers=pruned_layers,
-                                      selection=selection, reconstruct=args.reconstruct)
+        if args.sequential:
+            info = prune_hf_mlps_sequential(model, batches, criterion, block, sp,
+                                            shared=(layout == "shared"), seed=args.seed,
+                                            layers=pruned_layers, selection=selection,
+                                            need_grads=need_grads)
+        else:
+            info = prune_hf_mlps_in_place(model, criterion, block, sp, shared=(layout == "shared"),
+                                          stats=stats, seed=args.seed, layers=pruned_layers,
+                                          selection=selection, reconstruct=args.reconstruct)
         record(criterion, block, sp, layout, info["kept_fraction"], t0, selection)
 
     f.close()

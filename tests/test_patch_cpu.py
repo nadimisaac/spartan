@@ -138,3 +138,28 @@ def test_reconstruct_block_rows_refits_kept_blocks():
     w_same = w_dense.clone()
     reconstruct_block_rows(w_same, full, gram, bs, damp=0.0)
     assert torch.allclose(w_same, w_dense, atol=5e-2)  # fp32 solve on an ill-conditioned Gram
+
+
+def test_calibration_stats_layers_filter_restricts_hooks():
+    model = _tiny_qwen3()
+    stats = collect_calibration_stats(model, [_tokens()], need_grams=True, layers={1})
+    assert set(stats.act_norms) == {1} and set(stats.grams) == {1}
+    assert stats.grams[1]["mlp_in"].shape == (H, H) and stats.grams[1]["down_in"].shape == (INTER, INTER)
+
+
+def test_sequential_prune_keeps_fraction_zeroes_dropped_blocks_and_runs():
+    from spartan.models.patch import prune_hf_mlps_sequential
+
+    model = _tiny_qwen3()
+    batches = [_tokens(), _tokens(n=2)]
+    info = prune_hf_mlps_sequential(model, batches, "wanda", BS, 0.5, shared=True, seed=0)
+    assert info["kept_fraction"] == pytest.approx(0.5, abs=0.02)
+    for layer in decoder_layers(model):
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            w = getattr(layer.mlp, name).weight
+            blocks = w.view(w.shape[0] // BS, BS, w.shape[1] // BS, BS).abs().sum((1, 3))
+            assert (blocks == 0).sum() == pytest.approx(blocks.numel() / 2, abs=1)
+            assert torch.isfinite(w).all()
+    with torch.no_grad():
+        out = model(input_ids=_tokens(), labels=_tokens())
+    assert torch.isfinite(out.loss)

@@ -99,8 +99,12 @@ class CalibStats:
 
 
 def collect_calibration_stats(model, batches, need_grads: bool = False,
-                              need_grams: bool = False) -> CalibStats:
+                              need_grams: bool = False,
+                              layers: set[int] | None = None) -> CalibStats:
     """Run `batches` (iterable of (B, T) token tensors) through the model with hooks.
+
+    `layers` restricts the hooks (and the returned stats) to those decoder-layer
+    indices; the forward pass still runs through the whole model.
 
     Activation sums of squares are accumulated in float32 on the model's device.
     With need_grams, the Gram matrices X^T X of the same inputs are accumulated too
@@ -111,6 +115,7 @@ def collect_calibration_stats(model, batches, need_grads: bool = False,
     (cleared afterwards). Memory: Qwen3-1.7B's MLP weights are ~1.06B params, so the
     grads are ~2.1 GB in bf16.
     """
+    only = layers
     layers = decoder_layers(model)
     sumsq: dict[int, dict[str, torch.Tensor]] = {}
     grams: dict[int, dict[str, torch.Tensor]] = {}
@@ -127,6 +132,8 @@ def collect_calibration_stats(model, batches, need_grads: bool = False,
         return hook
 
     for i, layer in enumerate(layers):
+        if only is not None and i not in only:
+            continue
         hooks.append(layer.mlp.register_forward_pre_hook(make_hook(i, "mlp_in")))
         hooks.append(layer.mlp.down_proj.register_forward_pre_hook(make_hook(i, "down_in")))
 
@@ -158,6 +165,8 @@ def collect_calibration_stats(model, batches, need_grads: bool = False,
     stats.grams = grams
     if need_grads:
         for i, layer in enumerate(layers):
+            if only is not None and i not in only:
+                continue
             stats.grads[i] = {
                 name: getattr(layer.mlp, name).weight.grad.detach().clone() for name in PROJECTIONS
             }
@@ -312,6 +321,47 @@ def prune_hf_mlps_in_place(model, criterion, block_size, sparsity, *, shared=Tru
                 reconstruct_block_rows(w, lay, gram, block_size)
             else:
                 w.mul_(layout_to_mask(lay, block_size).to(w.device, w.dtype))
+            kept += int(lay.sum()) * block_size * block_size
+            total += w.numel()
+    return {"kept_params": kept, "total_params": total, "kept_fraction": kept / total}
+
+
+def prune_hf_mlps_sequential(model, batches, criterion, block_size, sparsity, *, shared=True,
+                             seed: int = 0, layers: set[int] | None = None,
+                             selection: str = "matrix", need_grads: bool = False) -> dict:
+    """Layer-propagated prune-and-refit (the SparseGPT protocol at block granularity).
+
+    Decoder layers are processed in order. For each one, the calibration batches
+    are run through the model *as pruned so far*, so the Gram matrices see the
+    activations the pruned network actually produces; gate/up are pruned and
+    refitted on them, then the batches run again so down_proj is refitted against
+    the pruned gate/up's output. Layouts are chosen from the same propagated
+    statistics. `batches` must be re-iterable (a list). Two calibration passes per
+    layer: 56 forwards of the calibration set for Qwen3-1.7B.
+    """
+    kept = total = 0
+    for i, layer in enumerate(decoder_layers(model)):
+        if layers is not None and i not in layers:
+            continue
+        mlp = layer.mlp
+        ws = [getattr(mlp, n).weight for n in PROJECTIONS]
+        stats = collect_calibration_stats(model, batches, need_grads=need_grads,
+                                          need_grams=True, layers={i})
+        with torch.no_grad():
+            layouts = mlp_layouts(
+                *ws, criterion, block_size, sparsity, shared=shared,
+                layer_stats=stats.act_norms.get(i), layer_grads=stats.grads.get(i),
+                generator=_layer_generator(seed, i), selection=selection,
+            )
+            gram_in = stats.grams[i]["mlp_in"]
+            reconstruct_block_rows(ws[0], layouts[0], gram_in, block_size)
+            reconstruct_block_rows(ws[1], layouts[1], gram_in, block_size)
+        del stats
+        stats_down = collect_calibration_stats(model, batches, need_grams=True, layers={i})
+        with torch.no_grad():
+            reconstruct_block_rows(ws[2], layouts[2], stats_down.grams[i]["down_in"], block_size)
+        del stats_down
+        for w, lay in zip(ws, layouts):
             kept += int(lay.sum()) * block_size * block_size
             total += w.numel()
     return {"kept_params": kept, "total_params": total, "kept_fraction": kept / total}
