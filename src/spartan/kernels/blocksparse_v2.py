@@ -406,10 +406,14 @@ def _triton():
         nw, ns = int(kv.pop("num_warps", 4)), int(kv.pop("num_stages", 3))
         return [triton.Config({k: int(v) for k, v in kv.items()}, num_warps=nw, num_stages=ns)]
 
+    # Autotune key: one tune per (rows, block, regime). Keying on the matrix shape too
+    # (RI, LEN_MAX) was correct but cost ~40 s per new shape on A100 (the GPU test
+    # suite went from 2 min pinned to 44 min autotuned); tile choice depends on those
+    # only weakly, and the sweep has 64 shape/sparsity combinations per M.
     pinned = _pinned("SPARTAN_V2_CONFIG")
     dense_times_bsr = triton.autotune(
         configs=pinned or _dxs_configs(),
-        key=["M", "RI", "LEN_MAX", "BS", "ATOMIC"],
+        key=["M", "BS", "ATOMIC"],
         prune_configs_by=None if pinned else {"early_config_prune": _dxs_prune},
         reset_to_zero=["OUT"],  # atomic path accumulates; keep tuning runs honest
         **autotune_kwargs,
@@ -418,7 +422,7 @@ def _triton():
     pinned_sdd = _pinned("SPARTAN_V2_SDD_CONFIG")
     bsr_from_dense = triton.autotune(
         configs=pinned_sdd or _sdd_configs(),
-        key=["M", "RI", "BS"],
+        key=["M", "BS"],
         prune_configs_by=None if pinned_sdd else {"early_config_prune": _sdd_prune},
         **autotune_kwargs,
     )(_bsr_from_dense_kernel)
