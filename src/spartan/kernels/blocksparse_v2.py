@@ -170,7 +170,6 @@ def _triton():
     if _triton_mod is not None:
         return _triton_mod
 
-    import inspect
     import itertools
     import os
     import types
@@ -342,17 +341,21 @@ def _triton():
     def _dxs_prune(configs, named_args, **kwargs):
         args = {**named_args, **kwargs}
         M, BS, atomic = args["M"], args["BS"], args["ATOMIC"]
+        small = M <= DECODE_M
         keep = []
         for c in configs:
             k = c.kwargs
             if k["TILE_N"] > BS:
                 continue  # a program covers at most one block-row
             per_thread = k["TILE_M"] * k["TILE_N"] // (32 * c.num_warps)  # fp32 acc registers
-            if atomic:
-                # Decode regime: M <= 16 rows, so TILE_M = 16 and parallelism comes from
-                # SPLIT_K. Tiles are tiny by design here, so no lower bound on work per
-                # thread (with BS = 16 it would empty the list), and 4 warps is plenty.
+            if small:
+                # Decode regime: M <= 16 rows, so TILE_M = 16, 4 warps, and no lower bound
+                # on work per thread (with BS = 16 it would empty the list). Split-K only
+                # on the atomic path; with direct stores the grid is RI * BS/TILE_N programs,
+                # already hundreds at TILE_N = 16, so split-K buys nothing but launches.
                 if k["TILE_M"] != 16 or c.num_warps != 4:
+                    continue
+                if not atomic and k["SPLIT_K"] != 1:
                     continue
             else:
                 if k["TILE_M"] == 16 or k["SPLIT_K"] != 1:
@@ -390,9 +393,11 @@ def _triton():
         assert keep, f"autotune filter left no configs for BS={BS}"
         return keep
 
+    # No on-disk autotune cache (cache_results): with a key that omits the matrix
+    # shape, a cache written by one process (the GPU tests, on 8x6-block matrices)
+    # was reused by the next (the sweep, on 1.7B shapes) and picked TILE_M=64,
+    # TILE_N=16 for every M=256 cell: 2.4x slower than a fresh tune (A100, 2026-11-04).
     autotune_kwargs = {}
-    if "cache_results" in inspect.signature(triton.runtime.autotuner.Autotuner.__init__).parameters:
-        autotune_kwargs["cache_results"] = True  # restored from the de-tuning bug
 
     # Single-config mode for compile debugging and A/B timing:
     #   SPARTAN_V2_CONFIG="TILE_M=64,TILE_N=64,TILE_K=64,SPLIT_K=1,GROUP_M=8,num_warps=4,num_stages=3"
@@ -406,14 +411,15 @@ def _triton():
         nw, ns = int(kv.pop("num_warps", 4)), int(kv.pop("num_stages", 3))
         return [triton.Config({k: int(v) for k, v in kv.items()}, num_warps=nw, num_stages=ns)]
 
-    # Autotune key: one tune per (rows, block, regime). Keying on the matrix shape too
-    # (RI, LEN_MAX) was correct but cost ~40 s per new shape on A100 (the GPU test
-    # suite went from 2 min pinned to 44 min autotuned); tile choice depends on those
-    # only weakly, and the sweep has 64 shape/sparsity combinations per M.
+    # Autotune key: one tune per (rows, block-rows of the sparse operand, block,
+    # regime). RI separates the GPU-test matrices from the model shapes and gate/up
+    # from down. LEN_MAX (sparsity) is left out: it changes the loop count, not the
+    # tile choice, and keying on it cost ~40 s per new shape on A100 (the GPU test
+    # suite went from 2 min pinned to 44 min autotuned).
     pinned = _pinned("SPARTAN_V2_CONFIG")
     dense_times_bsr = triton.autotune(
         configs=pinned or _dxs_configs(),
-        key=["M", "BS", "ATOMIC"],
+        key=["M", "RI", "BS", "ATOMIC"],
         prune_configs_by=None if pinned else {"early_config_prune": _dxs_prune},
         reset_to_zero=["OUT"],  # atomic path accumulates; keep tuning runs honest
         **autotune_kwargs,
@@ -422,7 +428,7 @@ def _triton():
     pinned_sdd = _pinned("SPARTAN_V2_SDD_CONFIG")
     bsr_from_dense = triton.autotune(
         configs=pinned_sdd or _sdd_configs(),
-        key=["M", "BS"],
+        key=["M", "RI", "BS"],
         prune_configs_by=None if pinned_sdd else {"early_config_prune": _sdd_prune},
         **autotune_kwargs,
     )(_bsr_from_dense_kernel)
@@ -433,7 +439,34 @@ def _triton():
     return _triton_mod
 
 
-DECODE_M = 16  # at or below this many rows the forward is a weight stream: use split-K + atomics
+DECODE_M = 16  # at or below this many rows the forward is a weight stream (decode regime)
+# Decode path. "direct": one TILE_M=16 program per (block-row, TILE_N sub-tile) streams
+# its whole compacted row and stores bf16. "atomic": split-K programs add fp32 partial
+# sums into a scratch buffer (3 launches: zero, kernel, copy). Measured on A100 at
+# M=1, 50% sparsity (results/quick_a100_v2_{direct,atomic}.csv, 2026-11-04):
+#   gate/up (N=6144, 384 direct programs at TILE_N=16): direct 0.024 ms, atomic 0.040
+#   down    (N=2048, 128 direct programs):                direct 0.040 ms, atomic 0.038
+# So direct wins once there are enough programs to cover the SMs about twice over,
+# and split-K is what fills the machine below that. "auto" applies that rule.
+DECODE_MODE = __import__("os").environ.get("SPARTAN_V2_DECODE", "auto")  # auto|direct|atomic
+DECODE_PROGRAMS_PER_SM = 2
+_sm_count_cache: dict = {}
+
+
+def _sm_count(device) -> int:
+    key = torch.device(device).index
+    if key not in _sm_count_cache:
+        _sm_count_cache[key] = torch.cuda.get_device_properties(device).multi_processor_count
+    return _sm_count_cache[key]
+
+
+def _use_atomic(M: int, n_cols: int, device) -> bool:
+    if M > DECODE_M:
+        return False
+    if DECODE_MODE != "auto":
+        return DECODE_MODE == "atomic"
+    direct_programs = n_cols // 16  # TILE_N=16 is the finest sub-tile the autotuner may pick
+    return direct_programs < DECODE_PROGRAMS_PER_SM * _sm_count(device)
 
 
 def dense_times_bsr(A, vals, index: BSRIndex, s_i, s_j, out, block, backend="triton"):
@@ -450,7 +483,7 @@ def dense_times_bsr(A, vals, index: BSRIndex, s_i, s_j, out, block, backend="tri
         _torch_dense_times_bsr(A, vals, index, s_i, s_j, out, block)
         return out
     t = _triton()
-    atomic = M <= DECODE_M
+    atomic = _use_atomic(M, out.shape[-1], A.device)
     target = out
     if atomic:
         # split-K partial sums land in fp32 via atomics; cast into the real output after
