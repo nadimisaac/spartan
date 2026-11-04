@@ -1,0 +1,9 @@
+model,criterion,block_size,sparsity,layout,selection,skip_layers,ppl,kept_fraction,n_windows,seq_len,seconds,gpu
+Qwen/Qwen3-1.7B,dense,0,0.0,none,none,only:6-13,14.62577686990445,1.0,8,2048,0.9,NVIDIA H100 80GB HBM3
+Qwen/Qwen3-1.7B,random,16,0.2,shared,matrix,only:6-13,17.216947483010156,0.8000081380208334,8,2048,1.8,NVIDIA H100 80GB HBM3
+Qwen/Qwen3-1.7B,dense,0,0.0,none,none,only:14-27,14.62577686990445,1.0,8,2048,0.9,NVIDIA H100 80GB HBM3
+Qwen/Qwen3-1.7B,random,16,0.2,shared,matrix,only:14-27,59.12208987348027,0.8000081380208334,8,2048,3.0,NVIDIA H100 80GB HBM3
+Qwen/Qwen3-1.7B,dense,0,0.0,none,none,only:6-27,14.62577686990445,1.0,8,2048,0.9,NVIDIA H100 80GB HBM3
+Qwen/Qwen3-1.7B,random,16,0.2,shared,matrix,only:6-27,84.05804628807049,0.8000081380208334,8,2048,4.3,NVIDIA H100 80GB HBM3
+Qwen/Qwen3-1.7B,dense,0,0.0,none,none,only:3-27,14.62577686990445,1.0,8,2048,0.9,NVIDIA H100 80GB HBM3
+Qwen/Qwen3-1.7B,random,16,0.2,shared,matrix,only:3-27,132.41968550922667,0.8000081380208334,8,2048,4.4,NVIDIA H100 80GB HBM3

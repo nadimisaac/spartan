@@ -1,0 +1,6 @@
+model,criterion,block_size,sparsity,layout,selection,skip_layers,ppl,kept_fraction,n_windows,seq_len,seconds,gpu
+Qwen/Qwen3-1.7B,dense,0,0.0,none,none,0,14.62577686990445,1.0,8,2048,0.2,NVIDIA H100 80GB HBM3
+Qwen/Qwen3-1.7B,wanda,1,0.5,independent,row,0,20.37733494629222,0.5,8,2048,23.5,NVIDIA H100 80GB HBM3
+Qwen/Qwen3-1.7B,wanda,2,0.5,independent,row,0,171.5762674473196,0.5,8,2048,5.5,NVIDIA H100 80GB HBM3
+Qwen/Qwen3-1.7B,wanda,4,0.5,independent,row,0,9871.995729298978,0.5,8,2048,5.3,NVIDIA H100 80GB HBM3
+Qwen/Qwen3-1.7B,wanda,8,0.5,independent,row,0,353689.1120154103,0.5,8,2048,4.5,NVIDIA H100 80GB HBM3
