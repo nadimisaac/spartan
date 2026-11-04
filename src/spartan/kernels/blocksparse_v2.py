@@ -1,49 +1,632 @@
-"""spartan's own block-sparse matmul kernel.
+"""spartan's own block-sparse matmul: gather-compacted BSR GEMM in Triton.
 
-This module is deliberately empty of implementation. It is the centerpiece of the
-project: a modern Triton block-sparse matmul written from scratch, validated by
-the test/bench harness, and measured against `blocksparse_tillet` (the
-baseline to beat) and cuBLAS.
+Interface mirrors `blocksparse_tillet.matmul(layout, block, mode, device)` so the
+tests and the bench harness swap kernels with no glue changes. Tensors follow
+the same conventions: dense operands are 4-D (Z, H=1, rows, cols); a sparse
+operand is (Z, nnz, block, block) holding the kept blocks of its matrix in
+row-major order over its layout (the layout is (H=1, R, C) or (R, C)).
 
-Design brief
-============
+    dds:  dense  = dense x sparse     (the MLP forward: X @ W_compressed)
+    dsd:  dense  = sparse x dense
+    sdd:  sparse = dense x dense      (the weight gradient)
 
-API contract
-------------
-Mirror the `matmul` class interface of `blocksparse_tillet` exactly
-(`matmul(layout, block, mode, device)` -> callable on 4-D tensors), so that
-tests/gpu/test_blocksparse_tillet.py can be re-pointed at this module and the
-bench harness can register it as another op with zero glue changes.
+Design in one paragraph
+-----------------------
+Every block-sparse GEMM here is a *dense* GEMM over a compacted index space plus
+one gather. Take Y = X @ B with B (K x N) block-sparse. For output block-column
+n, the kept blocks (k_0, n), (k_1, n), ... stacked along k form a dense
+(nnz_n * block) x block matrix; the only irregularity is that the matching X
+columns are gathered in runs of `block`. The kernel therefore iterates a
+compacted k index ck in [0, nnz_n * block) in steps of TILE_K, and maps it with
+two integer ops: block slot = ck // block, offset = ck % block, then the X
+column = col_idx[slot] * block + offset and the B element lives in block
+blk_id[slot]. Because ck is just an integer range, the compute tile
+(TILE_M, TILE_N, TILE_K) is independent of the sparsity block size: TILE_K can
+span several 16-wide blocks (fixing the small-block cliff: no more 16-wide
+MMAs and one pointer-chase per 16 columns), TILE_N can be a fraction of a
+128-wide block (fixing the large-block cliff: no more 128 x 256 fp32
+accumulators), and the range splits trivially for split-K in the decode regime
+(M <= 16) where the whole op is a weight stream and N/block programs cannot
+fill the GPU. The weight gradient uses the same trick on its output side: a
+program computes a (block x TILE_J) slab of *compacted* output columns for one
+block-row and scatters the finished blocks.
 
-Milestones (each one is a kernel-notes entry and a benchmark run)
------------------------------------------------------------------
-Forward kernel. DDS (dense = dense x sparse) forward, correctness-first: dense X times block-sparse W using a
-    row-pointer/column-index LUT you design yourself (don't copy Tillet's
-    increment-table encoding — design your own, then compare the two).
-    Grouped/swizzled program ordering for L2 reuse, fp32 accumulation.
-Backward kernels. DSD + SDD so the autograd Function covers grad-input and grad-weight;
-    training-capable end to end.
-Tile autotuning. Config space keyed on (K, BLOCK) — this fixes the
-    block-size cliff; tiles/warps/stages must scale with block size so blocksize=128
-    doesn't fall off a cliff. Add H100-flavored configs (wider tiles, more
-    stages, num_warps 8).
-Hopper features (cut from the one-month scope): TMA via tensor descriptors for the dense operand,
-    persistent-kernel variant. This is the "does IO-awareness come back on
-    H100?" experiment.
-SwiGLU fusion (cut from the one-month scope): fuse silu(gate) * up into the sparse matmuls — no
-    existing block-sparse library targets SwiGLU; candidate novelty for the
-    paper.
+Lookup table: plain CSR plus a CSC permutation over the same block storage
+(`BSRIndex`), i.e. for each block-row: a pointer range into (col_idx, blk_id).
+Forward uses the index over one axis, the input gradient the index over the
+other axis, and strides inside a block (stride_si, stride_sj) say whether a
+block is read as stored or transposed. No increment tables, no padding games;
+the vendored kernel's encoding (docstring of `dsd_lut` there) is the point of
+comparison.
 
-References
-----------
-- Triton matmul tutorial (grouped ordering):
-  https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html
-- Vendored baseline: src/spartan/kernels/blocksparse_tillet.py
-- MegaBlocks (MoE as block-sparse matmul): https://arxiv.org/abs/2211.15841
-- FlashAttention (IO-aware motivation, sparse-MLP remark): https://arxiv.org/abs/2205.14135
+Where IO-awareness lives: the gather touches only kept blocks of B and only the
+X columns those blocks need; a zero block is never addressed. X *rows* are
+still read once per output block-row tile, so L2 reuse of X is bounded by the
+block size (see docs/kernel-notes.md, "L2 reuse bound"); that bound, not the
+LUT, is what limits block 16 in the compute-bound regime.
+
+Two backends share all the plumbing: `backend="triton"` launches the kernels;
+`backend="torch"` runs an exact pure-PyTorch emulation of each kernel from the
+same index arrays and stride arguments, so the autograd plumbing is tested on a
+CPU laptop and the GPU session only has to validate the two @triton.jit bodies.
+
+Not supported (raise NotImplementedError): trans_a/trans_b/trans_c, H > 1.
+Neither the MLP layers nor the bench use them.
 """
+
+from __future__ import annotations
+
+import torch
+
+# ---------------------------------------------------------------------------------
+# Lookup table
+# ---------------------------------------------------------------------------------
+
+
+class BSRIndex:
+    """CSR-style index over one axis of a 2-D block layout.
+
+    `by="row"` indexes block-rows: for row r the kept blocks are slots
+    ptr[r]..ptr[r+1] of (idx, bid) where idx = block-column and bid = position of
+    that block in row-major storage (so bid is just 0..nnz-1 in order).
+    `by="col"` indexes block-columns the same way, with idx = block-row and bid
+    the row-major storage position (a permutation). Both views address the same
+    (nnz, block, block) value tensor; nothing is copied or re-laid-out.
+    """
+
+    def __init__(self, layout2d: torch.Tensor, by: str, device):
+        if layout2d.dim() != 2:
+            raise ValueError(f"layout must be 2-D, got shape {tuple(layout2d.shape)}")
+        layout2d = layout2d.to("cpu", torch.int64)
+        R, C = layout2d.shape
+        nz = layout2d.nonzero()  # row-major order == storage order of the value tensor
+        rows, cols = nz[:, 0], nz[:, 1]
+        nnz = nz.shape[0]
+        if by == "row":
+            counts = layout2d.sum(dim=1)
+            idx, bid = cols, torch.arange(nnz)
+        elif by == "col":
+            counts = layout2d.sum(dim=0)
+            perm = torch.argsort(cols * R + rows, stable=True)  # sort by (col, row)
+            idx, bid = rows[perm], perm
+        else:
+            raise ValueError("by must be 'row' or 'col'")
+        ptr = torch.zeros(counts.numel() + 1, dtype=torch.int64)
+        ptr[1:] = torch.cumsum(counts, 0)
+        self.by = by
+        self.n_rows = int(counts.numel())
+        self.nnz = int(nnz)
+        self.max_nnz = int(counts.max()) if nnz else 0
+        self.ptr = ptr.to(device, torch.int32)
+        self.idx = idx.to(device, torch.int32)
+        self.bid = bid.to(device, torch.int32)
+
+
+# ---------------------------------------------------------------------------------
+# Pure-torch emulation of the two kernels (CPU-testable, exact plumbing)
+# ---------------------------------------------------------------------------------
+
+
+def _blocks_as_ij(vals: torch.Tensor, s_i: int, s_j: int, block: int) -> torch.Tensor:
+    """View (Z, nnz, block, block) storage as blocks indexed [z, b, i_in, j_in].
+
+    The kernels address block element (i_in, j_in) at b*block^2 + i_in*s_i + j_in*s_j.
+    (s_i, s_j) == (block, 1) reads a block as stored; (1, block) reads it transposed.
+    """
+    if (s_i, s_j) == (block, 1):
+        return vals
+    if (s_i, s_j) == (1, block):
+        return vals.transpose(2, 3)
+    raise ValueError(f"block strides must be (block,1) or (1,block), got {(s_i, s_j)}")
+
+
+def _torch_dense_times_bsr(A, vals, index, s_i, s_j, out, block):
+    """out[z, m, r*block + i] = sum_j A[z, m, j] * S[z, i, j], S given by (vals, index, strides)."""
+    Z = A.shape[0]
+    blocks = _blocks_as_ij(vals, s_i, s_j, block)
+    ptr, idx, bid = index.ptr.tolist(), index.idx.long(), index.bid.long()
+    ar = torch.arange(block, device=A.device)
+    for r in range(index.n_rows):
+        lo, hi = ptr[r], ptr[r + 1]
+        if hi == lo:
+            out[:, :, r * block:(r + 1) * block].zero_()
+            continue
+        cols = (idx[lo:hi, None] * block + ar[None, :]).reshape(-1)  # gathered A columns
+        for z in range(Z):
+            # compacted S for this row: (nnz_r, block_i, block_j) -> (nnz_r*block_j, block_i)
+            s_c = blocks[z, bid[lo:hi]].permute(0, 2, 1).reshape(-1, block)
+            out[z, :, r * block:(r + 1) * block] = (
+                A[z][:, cols].float() @ s_c.float()
+            ).to(out.dtype)
+
+
+def _torch_bsr_from_dense(A, B, index, s_i, s_j, vals_out, block):
+    """vals_out holds S[i, j] = sum_m A[z, m, i] * B[z, m, j] for every kept block."""
+    Z = A.shape[0]
+    blocks = _blocks_as_ij(vals_out, s_i, s_j, block)  # a view: writes land in vals_out
+    ptr, idx, bid = index.ptr.tolist(), index.idx.long(), index.bid.long()
+    ar = torch.arange(block, device=A.device)
+    for r in range(index.n_rows):
+        lo, hi = ptr[r], ptr[r + 1]
+        if hi == lo:
+            continue
+        cols = (idx[lo:hi, None] * block + ar[None, :]).reshape(-1)
+        for z in range(Z):
+            res = A[z][:, r * block:(r + 1) * block].float().t() @ B[z][:, cols].float()
+            res = res.view(block, hi - lo, block).permute(1, 0, 2)  # (nnz_r, i_in, j_in)
+            blocks[z, bid[lo:hi]] = res.to(vals_out.dtype)
+
+
+# ---------------------------------------------------------------------------------
+# Triton kernels (imported lazily: triton has no macOS wheels)
+# ---------------------------------------------------------------------------------
+
+_triton_mod = None
+
+
+def _triton():
+    """Build the autotuned kernels on first use; cached in a module-level namespace."""
+    global _triton_mod
+    if _triton_mod is not None:
+        return _triton_mod
+
+    import inspect
+    import itertools
+    import types
+
+    import triton
+    import triton.language as tl
+
+    # ---- dense x sparse ------------------------------------------------------------
+
+    @triton.jit
+    def _dense_times_bsr_kernel(
+        A, S, OUT, PTR, IDX, BID,
+        M, RI, LEN_MAX,
+        stride_az, stride_am, stride_aj,
+        stride_sz, s_i, s_j,
+        stride_oz, stride_om, stride_oi,
+        BS: tl.constexpr, ATOMIC: tl.constexpr,
+        TILE_M: tl.constexpr, TILE_N: tl.constexpr, TILE_K: tl.constexpr,
+        GROUP_M: tl.constexpr, SPLIT_K: tl.constexpr,
+    ):
+        # out[m, r*BS + i] = sum over kept blocks (r, j_blk) of A[m, j_blk*BS + jj] * S_blk[i, jj]
+        SUB: tl.constexpr = BS // TILE_N  # output sub-tiles per block-row
+        pid = tl.program_id(0)
+        zs = tl.program_id(1)
+        z = zs // SPLIT_K
+        split = zs % SPLIT_K
+
+        # Grouped ordering (as in the Triton matmul tutorial): GROUP_M row-tiles of
+        # A are swept across all block-rows before moving on, so those A rows stay
+        # in L2 while the compacted weights stream through.
+        num_m = tl.cdiv(M, TILE_M)
+        num_i = RI * SUB
+        num_in_group = GROUP_M * num_i
+        group_id = pid // num_in_group
+        first_m = group_id * GROUP_M
+        group_m = tl.minimum(num_m - first_m, GROUP_M)
+        pid_m = first_m + (pid % num_in_group) % group_m
+        pid_i = (pid % num_in_group) // group_m
+        r = pid_i // SUB
+        sub = pid_i % SUB
+
+        start = tl.load(PTR + r)
+        end = tl.load(PTR + r + 1)
+        length = (end - start) * BS  # compacted K extent of this block-row
+        # split-K over the compacted range: chunk is a multiple of TILE_K so tiles never straddle
+        chunk = tl.cdiv(tl.cdiv(length, SPLIT_K), TILE_K) * TILE_K
+        k_begin = split * chunk
+        k_end = tl.minimum(k_begin + chunk, length)
+
+        offs_m = pid_m * TILE_M + tl.arange(0, TILE_M)
+        mask_m = offs_m < M
+        offs_i = sub * TILE_N + tl.arange(0, TILE_N)  # column offset inside the block
+
+        A += z.to(tl.int64) * stride_az
+        S += z.to(tl.int64) * stride_sz
+        OUT += z.to(tl.int64) * stride_oz
+        a_rows = A + offs_m[:, None].to(tl.int64) * stride_am
+
+        acc = tl.zeros((TILE_M, TILE_N), dtype=tl.float32)
+        for ck0 in range(k_begin, k_end, TILE_K):
+            offs_ck = ck0 + tl.arange(0, TILE_K)
+            mask_k = offs_ck < k_end
+            slot = offs_ck // BS
+            jj = offs_ck % BS
+            j_blk = tl.load(IDX + start + slot, mask=mask_k, other=0)
+            b_id = tl.load(BID + start + slot, mask=mask_k, other=0)
+            a_cols = j_blk * BS + jj
+            a = tl.load(
+                a_rows + a_cols[None, :] * stride_aj,
+                mask=mask_m[:, None] & mask_k[None, :], other=0.0,
+            )
+            s_ptrs = (
+                S + b_id[:, None].to(tl.int64) * (BS * BS)
+                + jj[:, None] * s_j + offs_i[None, :] * s_i
+            )
+            s = tl.load(s_ptrs, mask=mask_k[:, None], other=0.0)
+            acc = tl.dot(a, s, acc)
+
+        out_ptrs = (
+            OUT + offs_m[:, None].to(tl.int64) * stride_om
+            + (r * BS + offs_i)[None, :] * stride_oi
+        )
+        if ATOMIC:
+            tl.atomic_add(out_ptrs, acc, mask=mask_m[:, None])
+        else:
+            tl.store(out_ptrs, acc.to(OUT.dtype.element_ty), mask=mask_m[:, None])
+
+    # ---- sparse = dense^T x dense (weight gradient) --------------------------------
+
+    @triton.jit
+    def _bsr_from_dense_kernel(
+        A, B, S, PTR, IDX, BID,
+        M, RI,
+        stride_az, stride_am, stride_ai,
+        stride_bz, stride_bm, stride_bj,
+        stride_sz, s_i, s_j,
+        BS: tl.constexpr,
+        TILE_M: tl.constexpr, TILE_I: tl.constexpr, TILE_J: tl.constexpr,
+    ):
+        # S_blk[i, jj] for kept block (r, j_blk) = sum_m A[m, r*BS + i] * B[m, j_blk*BS + jj]
+        SUB: tl.constexpr = BS // TILE_I
+        pid_i = tl.program_id(0)
+        pid_j = tl.program_id(1)
+        z = tl.program_id(2)
+        r = pid_i // SUB
+        sub = pid_i % SUB
+
+        start = tl.load(PTR + r)
+        end = tl.load(PTR + r + 1)
+        length = (end - start) * BS
+        cj0 = pid_j * TILE_J
+        if cj0 >= length:
+            return
+
+        offs_cj = cj0 + tl.arange(0, TILE_J)
+        mask_j = offs_cj < length
+        slot = offs_cj // BS
+        jj = offs_cj % BS
+        j_blk = tl.load(IDX + start + slot, mask=mask_j, other=0)
+        b_id = tl.load(BID + start + slot, mask=mask_j, other=0)
+        b_cols = j_blk * BS + jj
+        i_in = sub * TILE_I + tl.arange(0, TILE_I)
+        offs_i = r * BS + i_in
+
+        A += z.to(tl.int64) * stride_az
+        B += z.to(tl.int64) * stride_bz
+        S += z.to(tl.int64) * stride_sz
+
+        acc = tl.zeros((TILE_I, TILE_J), dtype=tl.float32)
+        for m0 in range(0, M, TILE_M):
+            offs_m = m0 + tl.arange(0, TILE_M)
+            mask_m = offs_m < M
+            a = tl.load(
+                A + offs_m[:, None].to(tl.int64) * stride_am + offs_i[None, :] * stride_ai,
+                mask=mask_m[:, None], other=0.0,
+            )
+            b = tl.load(
+                B + offs_m[:, None].to(tl.int64) * stride_bm + b_cols[None, :] * stride_bj,
+                mask=mask_m[:, None] & mask_j[None, :], other=0.0,
+            )
+            acc = tl.dot(tl.trans(a), b, acc)
+
+        s_ptrs = (
+            S + b_id[None, :].to(tl.int64) * (BS * BS)
+            + i_in[:, None] * s_i + jj[None, :] * s_j
+        )
+        tl.store(s_ptrs, acc.to(S.dtype.element_ty), mask=mask_j[None, :])
+
+    # ---- autotune spaces -----------------------------------------------------------
+    # The tile is decoupled from the block, so the config space is one product
+    # filtered per call by (M, BS): the filter is the block-size-aware part of the
+    # Bug-3 fix, not a hardcoded table per block size.
+
+    def _dxs_configs():
+        cfgs = []
+        # ~100 configs survive the per-call filter at most; stages 3-4 only (2 rarely wins
+        # on A100/H100 for matmul-shaped loops) and split-K in powers of 4 keep tuning time
+        # within the GPU session budget. Widen here if the sweep shows a config at an edge.
+        for tm, tn, tk, w, st in itertools.product(
+            (16, 64, 128, 256), (16, 32, 64, 128), (32, 64, 128), (4, 8), (3, 4)
+        ):
+            for sk in ((1, 4, 16) if tm == 16 else (1,)):
+                cfgs.append(triton.Config(
+                    {"TILE_M": tm, "TILE_N": tn, "TILE_K": tk, "GROUP_M": 8, "SPLIT_K": sk},
+                    num_warps=w, num_stages=st,
+                ))
+        return cfgs
+
+    def _dxs_prune(configs, named_args, **kwargs):
+        args = {**named_args, **kwargs}
+        M, BS, atomic = args["M"], args["BS"], args["ATOMIC"]
+        keep = []
+        for c in configs:
+            k = c.kwargs
+            if k["TILE_N"] > BS:
+                continue  # a program covers at most one block-row
+            per_thread = k["TILE_M"] * k["TILE_N"] // (32 * c.num_warps)  # fp32 acc registers
+            if atomic:
+                # Decode regime: M <= 16 rows, so TILE_M = 16 and parallelism comes from
+                # SPLIT_K. Tiles are tiny by design here, so no lower bound on work per
+                # thread (with BS = 16 it would empty the list), and 4 warps is plenty.
+                if k["TILE_M"] != 16 or c.num_warps != 4:
+                    continue
+            else:
+                if k["TILE_M"] == 16 or k["SPLIT_K"] != 1:
+                    continue
+                if k["TILE_M"] > 64 and M <= 64:
+                    continue
+                if per_thread < 8:
+                    continue  # too little work per thread
+            if per_thread > 128:
+                continue  # register pressure -> spills
+            keep.append(c)
+        assert keep, f"autotune filter left no configs for M={M}, BS={BS}, atomic={atomic}"
+        return keep
+
+    def _sdd_configs():
+        return [
+            triton.Config({"TILE_M": tm, "TILE_I": ti, "TILE_J": tj}, num_warps=w, num_stages=st)
+            for tm, ti, tj, w, st in itertools.product(
+                (32, 64, 128), (16, 32, 64, 128), (32, 64, 128), (4, 8), (3, 4)
+            )
+        ]
+
+    def _sdd_prune(configs, named_args, **kwargs):
+        args = {**named_args, **kwargs}
+        BS = args["BS"]
+        keep = []
+        for c in configs:
+            k = c.kwargs
+            if k["TILE_I"] > BS:
+                continue
+            per_thread = k["TILE_I"] * k["TILE_J"] // (32 * c.num_warps)
+            if per_thread > 128 or per_thread < 8:
+                continue
+            keep.append(c)
+        assert keep, f"autotune filter left no configs for BS={BS}"
+        return keep
+
+    autotune_kwargs = {}
+    if "cache_results" in inspect.signature(triton.runtime.autotuner.Autotuner.__init__).parameters:
+        autotune_kwargs["cache_results"] = True  # restored from the de-tuning bug
+
+    dense_times_bsr = triton.autotune(
+        configs=_dxs_configs(),
+        key=["M", "RI", "LEN_MAX", "BS", "ATOMIC"],
+        prune_configs_by={"early_config_prune": _dxs_prune},
+        reset_to_zero=["OUT"],  # atomic path accumulates; keep tuning runs honest
+        **autotune_kwargs,
+    )(_dense_times_bsr_kernel)
+
+    bsr_from_dense = triton.autotune(
+        configs=_sdd_configs(),
+        key=["M", "RI", "BS"],
+        prune_configs_by={"early_config_prune": _sdd_prune},
+        **autotune_kwargs,
+    )(_bsr_from_dense_kernel)
+
+    _triton_mod = types.SimpleNamespace(
+        triton=triton, dense_times_bsr=dense_times_bsr, bsr_from_dense=bsr_from_dense
+    )
+    return _triton_mod
+
+
+DECODE_M = 16  # at or below this many rows the forward is a weight stream: use split-K + atomics
+
+
+def dense_times_bsr(A, vals, index: BSRIndex, s_i, s_j, out, block, backend="triton"):
+    """out[z, m, r*block + i] = sum_j A[z, m, j] * S[z, i, j]  (A: (Z, M, J), out: (Z, M, RI*block)).
+
+    S is the block-sparse matrix described by `index` (one entry per block-row r,
+    listing block-columns j_blk and storage ids) and the (Z, nnz, block, block)
+    `vals`, read with intra-block strides (s_i, s_j). A and out may be
+    non-contiguous views (that is how dsd/sdd and the gradients reuse this one
+    kernel); only their strides are passed down.
+    """
+    Z, M, _ = A.shape
+    if backend == "torch":
+        _torch_dense_times_bsr(A, vals, index, s_i, s_j, out, block)
+        return out
+    t = _triton()
+    atomic = M <= DECODE_M
+    target = out
+    if atomic:
+        # split-K partial sums land in fp32 via atomics; cast into the real output after
+        target = torch.zeros(out.shape, dtype=torch.float32, device=out.device)
+    grid = lambda meta: (
+        t.triton.cdiv(M, meta["TILE_M"]) * index.n_rows * (block // meta["TILE_N"]),
+        Z * meta["SPLIT_K"],
+    )
+    t.dense_times_bsr[grid](
+        A, vals, target, index.ptr, index.idx, index.bid,
+        M, index.n_rows, index.max_nnz * block,
+        A.stride(0), A.stride(1), A.stride(2),
+        vals.stride(0), s_i, s_j,
+        target.stride(0), target.stride(1), target.stride(2),
+        BS=block, ATOMIC=atomic,
+    )
+    if atomic:
+        out.copy_(target)
+    return out
+
+
+def bsr_from_dense(A, B, index: BSRIndex, s_i, s_j, vals_out, block, backend="triton"):
+    """vals_out[z, blk(i_blk, j_blk)][i, j] = sum_m A[z, m, i_blk*block + i] * B[z, m, j_blk*block + j].
+
+    A: (Z, M, RI*block), B: (Z, M, J). Every kept block is written exactly once.
+    """
+    Z, M, _ = A.shape
+    if backend == "torch":
+        _torch_bsr_from_dense(A, B, index, s_i, s_j, vals_out, block)
+        return vals_out
+    t = _triton()
+    grid = lambda meta: (
+        index.n_rows * (block // meta["TILE_I"]),
+        t.triton.cdiv(max(index.max_nnz, 1) * block, meta["TILE_J"]),
+        Z,
+    )
+    t.bsr_from_dense[grid](
+        A, B, vals_out, index.ptr, index.idx, index.bid,
+        M, index.n_rows,
+        A.stride(0), A.stride(1), A.stride(2),
+        B.stride(0), B.stride(1), B.stride(2),
+        vals_out.stride(0), s_i, s_j,
+        BS=block,
+    )
+    return vals_out
+
+
+# ---------------------------------------------------------------------------------
+# Autograd plumbing: every mode and gradient is one of the two kernels with the
+# right operand views, index axis and intra-block strides.
+# ---------------------------------------------------------------------------------
+
+
+def _as3(x4: torch.Tensor) -> torch.Tensor:
+    """(Z, 1, rows, cols) -> (Z, rows, cols) view."""
+    if x4.dim() != 4 or x4.shape[1] != 1:
+        raise NotImplementedError(f"dense operands must be (Z, 1, rows, cols); got {tuple(x4.shape)}")
+    return x4[:, 0]
+
+
+class _BlockSparseMatmul(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, b, mm: "matmul"):
+        ctx.save_for_backward(a, b)
+        ctx.mm = mm
+        return mm._forward(a, b)
+
+    @staticmethod
+    def backward(ctx, dc):
+        a, b = ctx.saved_tensors
+        mm = ctx.mm
+        da = mm._grad_a(a, b, dc) if ctx.needs_input_grad[0] else None
+        db = mm._grad_b(a, b, dc) if ctx.needs_input_grad[1] else None
+        return da, db, None
 
 
 class matmul:  # lowercase mirrors the vendored class name/interface on purpose
-    def __init__(self, layout, block, mode, device, trans_a=False, trans_b=False, trans_c=False):
-        raise NotImplementedError("hand-implementation pending — see module docstring, forward kernel")
+    """Callable block-sparse matmul for one (layout, block, mode); see module docstring.
+
+    `layout` is (H=1, R, C) or (R, C) over the *sparse operand's* block grid:
+        dds: B is (K x N) -> layout (K/block, N/block)
+        dsd: A is (M x K) -> layout (M/block, K/block)
+        sdd: C is (M x N) -> layout (M/block, N/block)
+    The sparse operand's values are (Z, nnz, block, block), blocks in row-major
+    layout order, each block stored as it appears in the matrix (not transposed).
+    """
+
+    def __init__(self, layout, block, mode, device, trans_a=False, trans_b=False, trans_c=False,
+                 backend="triton"):
+        if mode not in ("sdd", "dsd", "dds"):
+            raise NotImplementedError("Supported modes are: sdd, dsd, dds")
+        if trans_a or trans_b or trans_c:
+            raise NotImplementedError("transposed operands are not supported; pass views instead")
+        if backend not in ("triton", "torch"):
+            raise ValueError(f"backend must be 'triton' or 'torch', got {backend!r}")
+        layout = torch.as_tensor(layout)
+        if layout.dim() == 3:
+            if layout.shape[0] != 1:
+                raise NotImplementedError("H > 1 layouts are not supported")
+            layout = layout[0]
+        self.layout = layout.to(torch.int64)
+        self.block = int(block)
+        self.mode = mode
+        self.device = device
+        self.backend = backend
+        self.spdims = (1, *self.layout.shape)
+        self.nnz = int(self.layout.sum())
+        if self.nnz == 0:
+            raise ValueError("layout has no kept blocks; the compressed operand would be empty")
+        self.by_row = BSRIndex(self.layout, "row", device)
+        self.by_col = BSRIndex(self.layout, "col", device)
+
+    # -- helpers --------------------------------------------------------------------
+
+    def _dense_out(self, like, rows, cols):
+        return torch.empty((like.shape[0], 1, rows, cols), dtype=like.dtype, device=like.device)
+
+    def _sparse_out(self, like):
+        return torch.empty((like.shape[0], self.nnz, self.block, self.block),
+                           dtype=like.dtype, device=like.device)
+
+    def _dxs(self, A3, vals, index, s_i, s_j, out3):
+        return dense_times_bsr(A3, vals, index, s_i, s_j, out3, self.block, self.backend)
+
+    def _sdd(self, A3, B3, index, s_i, s_j, vals_out):
+        return bsr_from_dense(A3, B3, index, s_i, s_j, vals_out, self.block, self.backend)
+
+    # -- forward ----------------------------------------------------------------------
+
+    def _forward(self, a, b):
+        bs, R, C = self.block, *self.layout.shape
+        if self.mode == "dds":
+            # c[m, n] = sum_k a[m, k] B[k, n]; B over (RK=R, RN=C). Rows of S are n: index by col.
+            # Block element (i=n_in, j=k_in) is stored at k_in*bs + n_in -> (s_i, s_j) = (1, bs).
+            A3 = _as3(a)
+            c = self._dense_out(a, A3.shape[1], C * bs)
+            self._dxs(A3, b, self.by_col, 1, bs, _as3(c))
+            return c
+        if self.mode == "dsd":
+            # c[m, n] = sum_k A[m, k] b[k, n]; A over (RM=R, RK=C). Compute c^T[n, m] =
+            # sum_k b^T[n, k] A[m, k]: dense operand b^T, S rows are m: index by row,
+            # block element (i=m_in, j=k_in) at m_in*bs + k_in -> (bs, 1); write c^T view.
+            B3 = _as3(b)
+            c = self._dense_out(b, R * bs, B3.shape[2])
+            self._dxs(B3.transpose(1, 2), a, self.by_row, bs, 1, _as3(c).transpose(1, 2))
+            return c
+        # sdd: C[m, n] = sum_k a[m, k] b[k, n]; C over (RM=R, RN=C). S[i=m, j=n] = sum_k a^T[k, m] b[k, n].
+        A3, B3 = _as3(a), _as3(b)
+        c = self._sparse_out(a)
+        self._sdd(A3.transpose(1, 2), B3, self.by_row, bs, 1, c)
+        return c
+
+    # -- backward ---------------------------------------------------------------------
+
+    def _grad_a(self, a, b, dc):
+        bs = self.block
+        if self.mode == "dds":
+            # da[m, k] = sum_n dc[m, n] B[k, n]: S rows are k: index by row; element
+            # (i=k_in, j=n_in) at k_in*bs + n_in -> (bs, 1).
+            da = torch.empty_like(a)
+            self._dxs(_as3(dc), b, self.by_row, bs, 1, _as3(da))
+            return da
+        if self.mode == "dsd":
+            # da (sparse over (RM, RK)): block[m, k] = sum_n dc[m, n] b[k, n]
+            #   = sum_n dc^T[n, m] b^T[n, k]  -> sdd with A'=dc^T, B'=b^T, rows m, (bs, 1).
+            da = self._sparse_out(dc)
+            self._sdd(_as3(dc).transpose(1, 2), _as3(b).transpose(1, 2), self.by_row, bs, 1, da)
+            return da
+        # sdd: da[m, k] = sum_n C[m, n] b[k, n]. Compute da^T[k, m] = sum_n b[k, n] C[m, n]:
+        # dense operand b (K x N), S rows are m: index by row, element (i=m_in, j=n_in) -> (bs, 1).
+        da = torch.empty_like(a)
+        self._dxs(_as3(b), dc, self.by_row, bs, 1, _as3(da).transpose(1, 2))
+        return da
+
+    def _grad_b(self, a, b, dc):
+        bs = self.block
+        if self.mode == "dds":
+            # db (sparse over (RK, RN)): block[k, n] = sum_m a[m, k] dc[m, n] -> sdd rows k, (bs, 1).
+            db = self._sparse_out(dc)
+            self._sdd(_as3(a), _as3(dc), self.by_row, bs, 1, db)
+            return db
+        if self.mode == "dsd":
+            # db[k, n] = sum_m A[m, k] dc[m, n]. Compute db^T[n, k] = sum_m dc^T[n, m] A[m, k]:
+            # dense operand dc^T, S rows are k: index by col, element (i=k_in, j=m_in) at
+            # m_in*bs + k_in -> (1, bs); write db^T view.
+            db = torch.empty_like(b)
+            self._dxs(_as3(dc).transpose(1, 2), a, self.by_col, 1, bs, _as3(db).transpose(1, 2))
+            return db
+        # sdd: db[k, n] = sum_m a[m, k] C[m, n]: dense operand a^T (K x M), S rows are n:
+        # index by col, element (i=n_in, j=m_in) at m_in*bs + n_in -> (1, bs).
+        db = torch.empty_like(b)
+        self._dxs(_as3(a).transpose(1, 2), dc, self.by_col, 1, bs, _as3(db))
+        return db
+
+    def __call__(self, a, b, out=None):
+        if out is not None:
+            raise NotImplementedError("out= is not supported")
+        return _BlockSparseMatmul.apply(a, b, self)
