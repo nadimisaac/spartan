@@ -94,13 +94,18 @@ class CalibStats:
 
     act_norms: dict[int, dict[str, torch.Tensor]] = field(default_factory=dict)
     grads: dict[int, dict[str, torch.Tensor]] = field(default_factory=dict)
+    grams: dict[int, dict[str, torch.Tensor]] = field(default_factory=dict)
     n_tokens: int = 0
 
 
-def collect_calibration_stats(model, batches, need_grads: bool = False) -> CalibStats:
+def collect_calibration_stats(model, batches, need_grads: bool = False,
+                              need_grams: bool = False) -> CalibStats:
     """Run `batches` (iterable of (B, T) token tensors) through the model with hooks.
 
     Activation sums of squares are accumulated in float32 on the model's device.
+    With need_grams, the Gram matrices X^T X of the same inputs are accumulated too
+    (grams[i] = {"mlp_in": (H, H), "down_in": (I, I)}, float32 on device: ~170 MB per
+    layer for Qwen3-1.7B), for least-squares reconstruction after pruning.
     With need_grads, only MLP weights require grad, the loss is the model's own
     causal-LM loss, and gradients accumulate across batches in each weight's .grad
     (cleared afterwards). Memory: Qwen3-1.7B's MLP weights are ~1.06B params, so the
@@ -108,14 +113,17 @@ def collect_calibration_stats(model, batches, need_grads: bool = False) -> Calib
     """
     layers = decoder_layers(model)
     sumsq: dict[int, dict[str, torch.Tensor]] = {}
+    grams: dict[int, dict[str, torch.Tensor]] = {}
     hooks = []
 
     def make_hook(i, key):
         def hook(module, inputs):
-            x = inputs[0]
-            acc = x.detach().float().reshape(-1, x.shape[-1]).square().sum(0)
+            x = inputs[0].detach().float().reshape(-1, inputs[0].shape[-1])
             sumsq.setdefault(i, {})
-            sumsq[i][key] = sumsq[i].get(key, 0) + acc
+            sumsq[i][key] = sumsq[i].get(key, 0) + x.square().sum(0)
+            if need_grams:
+                grams.setdefault(i, {})
+                grams[i][key] = grams[i].get(key, 0) + x.T @ x
         return hook
 
     for i, layer in enumerate(layers):
@@ -147,6 +155,7 @@ def collect_calibration_stats(model, batches, need_grads: bool = False) -> Calib
     stats = CalibStats(n_tokens=n_tokens)
     for i in sumsq:
         stats.act_norms[i] = {k: v.sqrt() for k, v in sumsq[i].items()}
+    stats.grams = grams
     if need_grads:
         for i, layer in enumerate(layers):
             stats.grads[i] = {
@@ -228,14 +237,63 @@ def restore_mlp_weights(model, snapshot: dict[str, torch.Tensor]) -> None:
 
 
 @torch.no_grad()
+def reconstruct_block_rows(weight, layout, gram, block_size, damp: float = 0.01) -> None:
+    """Prune `weight` (the *dense* matrix, in place) to `layout` with a least-squares refit
+    of the kept blocks, so the pruned matrix reproduces the dense matrix's outputs on
+    the calibration inputs as closely as its support allows.
+
+    For every block-row b (rows R_b, kept input columns S_b from the layout), the
+    rows W[R_b, S_b] are set to argmin ||X W_S^T - X W_dense^T||_F, i.e.
+    W_dense[R_b, :] H[:, S_b] H[S_b, S_b]^-1 with H = X^T X the calibration Gram
+    matrix (damped by `damp` x mean diagonal, as SparseGPT does). This is the
+    optimal-brain-surgeon / SparseGPT update for a fixed mask, and the block structure
+    is what makes it cheap: all rows of a block-row share S_b, so it is one Cholesky
+    per block-row (384 solves of 1024x1024 for a 50%-pruned Qwen3-1.7B gate_proj)
+    instead of one per row. Dropped blocks stay exactly zero.
+
+    Why it is needed (2026-11-04 H100 runs): one-shot block pruning of Qwen3-1.7B
+    without a weight update collapses at 50% sparsity for every criterion and any
+    block size >= 2 (block 1 = unstructured Wanda gives ppl 20; block 2 gives 172,
+    block 8 gives 3.5e5).
+    """
+    K = weight.shape[1]
+    H = gram.to(weight.device, torch.float32)
+    H = H + damp * H.diagonal().mean() * torch.eye(K, device=H.device)
+    W = weight.detach().float()
+    out = torch.zeros_like(W)
+    offsets = torch.arange(block_size, device=H.device)
+    for b in range(layout.shape[0]):
+        kept = layout[b].nonzero().flatten().to(H.device)
+        if kept.numel() == 0:
+            continue  # whole block-row dropped: nothing to refit
+        S = (kept[:, None] * block_size + offsets[None, :]).flatten()
+        r0 = b * block_size
+        rhs = (W[r0:r0 + block_size] @ H[:, S]).T.contiguous()  # (k, bs)
+        H_SS = H[S][:, S]
+        try:
+            sol = torch.cholesky_solve(rhs, torch.linalg.cholesky(H_SS))
+        except torch.linalg.LinAlgError:
+            sol = torch.linalg.solve(H_SS, rhs)
+        out[r0:r0 + block_size, S] = sol.T
+    weight.copy_(out.to(weight.dtype))
+
+
+@torch.no_grad()
 def prune_hf_mlps_in_place(model, criterion, block_size, sparsity, *, shared=True,
                            stats: CalibStats | None = None, seed: int = 0,
-                           layers: set[int] | None = None, selection: str = "matrix") -> dict:
+                           layers: set[int] | None = None, selection: str = "matrix",
+                           reconstruct: bool = False) -> dict:
     """Zero the dropped blocks of every MLP weight in place. Returns kept-parameter stats.
 
     `layers` restricts pruning to those decoder-layer indices (ablation studies);
-    the kept fraction is then over the pruned layers only.
+    the kept fraction is then over the pruned layers only. `reconstruct` refits the
+    kept blocks by least squares on the calibration Gram matrices
+    (reconstruct_block_rows; needs collect_calibration_stats(need_grams=True)).
+    The down projection is refitted against the *dense* model's intermediate
+    activations, not the pruned gate/up's; a sequential pass would be better.
     """
+    if reconstruct and (stats is None or not stats.grams):
+        raise ValueError("reconstruct needs collect_calibration_stats(..., need_grams=True)")
     kept = total = 0
     for i, layer in enumerate(decoder_layers(model)):
         if layers is not None and i not in layers:
@@ -248,8 +306,12 @@ def prune_hf_mlps_in_place(model, criterion, block_size, sparsity, *, shared=Tru
             layer_grads=stats.grads.get(i) if stats else None,
             generator=_layer_generator(seed, i), selection=selection,
         )
-        for w, lay in zip(ws, layouts):
-            w.mul_(layout_to_mask(lay, block_size).to(w.device, w.dtype))
+        for name, w, lay in zip(PROJECTIONS, ws, layouts):
+            if reconstruct:  # prunes and refits from the dense weight
+                gram = stats.grams[i]["down_in" if name == "down_proj" else "mlp_in"]
+                reconstruct_block_rows(w, lay, gram, block_size)
+            else:
+                w.mul_(layout_to_mask(lay, block_size).to(w.device, w.dtype))
             kept += int(lay.sum()) * block_size * block_size
             total += w.numel()
     return {"kept_params": kept, "total_params": total, "kept_fraction": kept / total}

@@ -36,7 +36,8 @@ from spartan.models.patch import (
     snapshot_mlp_weights,
 )
 
-FIELDS = ["model", "criterion", "block_size", "sparsity", "layout", "selection", "skip_layers", "ppl",
+FIELDS = ["model", "criterion", "block_size", "sparsity", "layout", "selection", "reconstruct",
+          "skip_layers", "ppl",
           "kept_fraction", "n_windows", "seq_len", "seconds", "gpu"]
 
 
@@ -62,6 +63,9 @@ def main() -> None:
     p.add_argument("--layers", default=None,
                    help="prune only these decoder layers, e.g. '6-13' or '0,2,5' (ablations); "
                         "overrides --skip-layers and is recorded in the skip_layers column")
+    p.add_argument("--reconstruct", action="store_true",
+                   help="least-squares refit of kept blocks on calibration Gram matrices "
+                        "(block-structured SparseGPT update; see patch.reconstruct_block_rows)")
     p.add_argument("--skip-layers", type=int, default=0,
                    help="leave the first N decoder layers dense (massive-activation layers; "
                         "the per-layer ablation showed layers 0 and 2 alone collapse the model)")
@@ -79,11 +83,12 @@ def main() -> None:
     need_norms = any(c in ("wanda", "saliency") for c in args.criteria) or not args.no_unstructured
     need_grads = "saliency" in args.criteria
     stats = None
-    if need_norms:
+    if need_norms or args.reconstruct:
         calib_chunks = tokenize_to_chunks(load_text(args.eval_source, "train"), tok, args.seq_len)
         batches = calibration_batches(calib_chunks, args.nsamples, args.batch_size, args.seed)
         t0 = time.time()
-        stats = collect_calibration_stats(model, batches, need_grads=need_grads)
+        stats = collect_calibration_stats(model, batches, need_grads=need_grads,
+                                          need_grams=args.reconstruct)
         print(f"calibration: {stats.n_tokens} tokens, grads={need_grads}, {time.time() - t0:.0f}s")
 
     snapshot = snapshot_mlp_weights(model)
@@ -106,7 +111,8 @@ def main() -> None:
     def record(criterion, block, sparsity, layout, kept, t0, selection="none"):
         ppl = perplexity(model, eval_chunks, args.batch_size, args.max_windows)
         row = dict(model=args.model, criterion=criterion, block_size=block, sparsity=sparsity,
-                   layout=layout, selection=selection, skip_layers=args.skip_layers, ppl=ppl,
+                   layout=layout, selection=selection, reconstruct=args.reconstruct,
+                   skip_layers=args.skip_layers, ppl=ppl,
                    kept_fraction=kept,
                    n_windows=n_windows,
                    seq_len=args.seq_len, seconds=round(time.time() - t0, 1), gpu=gpu)
@@ -132,7 +138,7 @@ def main() -> None:
         restore_mlp_weights(model, snapshot)
         info = prune_hf_mlps_in_place(model, criterion, block, sp, shared=(layout == "shared"),
                                       stats=stats, seed=args.seed, layers=pruned_layers,
-                                      selection=selection)
+                                      selection=selection, reconstruct=args.reconstruct)
         record(criterion, block, sp, layout, info["kept_fraction"], t0, selection)
 
     f.close()

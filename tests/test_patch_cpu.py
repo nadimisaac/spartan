@@ -107,3 +107,34 @@ def test_set_model_layouts_then_sparsify_matches_in_place_pruning():
     with torch.no_grad():
         torch.testing.assert_close(model_b(input_ids=x).logits, model_a(input_ids=x).logits,
                                    rtol=1e-4, atol=1e-4)
+
+
+def test_reconstruct_block_rows_refits_kept_blocks():
+    """Refit lowers the output error vs plain masking and leaves dropped blocks at zero."""
+    from spartan.layers.masks import layout_from_scores, layout_to_mask
+    from spartan.models.patch import reconstruct_block_rows
+
+    torch.manual_seed(0)
+    bs, rows, k = 8, 32, 64
+    basis = torch.randn(k, 16)
+    x = torch.randn(4000, 16) @ basis.T + 0.1 * torch.randn(4000, k)  # correlated inputs
+    w_dense = torch.randn(rows, k)
+    layout = layout_from_scores(torch.rand(rows // bs, k // bs), 0.5, "row")
+    mask = layout_to_mask(layout, bs)
+    gram = x.T @ x
+
+    w_masked = w_dense * mask
+    w_refit = w_dense.clone()
+    reconstruct_block_rows(w_refit, layout, gram, bs, damp=1e-6)
+
+    target = x @ w_dense.T
+    err_masked = (x @ w_masked.T - target).norm()
+    err_refit = (x @ w_refit.T - target).norm()
+    assert err_refit < 0.7 * err_masked
+    assert torch.equal(w_refit[mask == 0], torch.zeros_like(w_refit[mask == 0]))
+
+    # sparsity 0 with no damping: the refit is the identity
+    full = torch.ones_like(layout)
+    w_same = w_dense.clone()
+    reconstruct_block_rows(w_same, full, gram, bs, damp=0.0)
+    assert torch.allclose(w_same, w_dense, atol=5e-2)  # fp32 solve on an ill-conditioned Gram
