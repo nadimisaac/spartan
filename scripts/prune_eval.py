@@ -59,6 +59,9 @@ def main() -> None:
     p.add_argument("--quick", action="store_true", help="tiny grid + 8 eval windows")
     p.add_argument("--selection", nargs="+", default=["matrix"], choices=["matrix", "row"],
                    help="top-k over the whole matrix, or per block-row (Wanda's per-output group)")
+    p.add_argument("--layers", default=None,
+                   help="prune only these decoder layers, e.g. '6-13' or '0,2,5' (ablations); "
+                        "overrides --skip-layers and is recorded in the skip_layers column")
     p.add_argument("--skip-layers", type=int, default=0,
                    help="leave the first N decoder layers dense (massive-activation layers; "
                         "the per-layer ablation showed layers 0 and 2 alone collapse the model)")
@@ -86,6 +89,12 @@ def main() -> None:
     snapshot = snapshot_mlp_weights(model)
     n_layers = len(decoder_layers(model))
     pruned_layers = set(range(args.skip_layers, n_layers))
+    if args.layers:
+        pruned_layers = set()
+        for part in args.layers.split(","):
+            lo, _, hi = part.partition("-")
+            pruned_layers.update(range(int(lo), int(hi or lo) + 1))
+        args.skip_layers = f"only:{args.layers}"
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     new_file = not out.exists()
