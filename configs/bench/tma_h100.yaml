@@ -1,0 +1,14 @@
+# TMA-descriptor block-sparse kernel experiment (H100, 2026-11-04). Question: does
+# loading kept blocks by coordinate through TMA, from the dense weight layout, put the
+# sparse GEMM on the same per-FLOP rate as Triton's dense Hopper kernel (326 TF/s in
+# the full sweep) where the gather-compacted kernel sat at 170-190? Sparsity 0 is the
+# dense ceiling of the new path itself. Run with
+#   --ops torch_dense triton_dense blocksparse_v2 blocksparse_tma
+shapes:
+  - { name: qwen3_1p7b_gate_up, K: 2048, N: 6144 }
+  - { name: qwen3_1p7b_down, K: 6144, N: 2048 }
+M: [1, 16, 256, 4096, 16384]
+sparsity: [0.0, 0.5, 0.8]
+block_size: [64, 128]
+dtype: [bf16]
+seed: 0

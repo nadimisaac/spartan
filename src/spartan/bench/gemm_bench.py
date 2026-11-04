@@ -22,7 +22,8 @@ is no memory-boundedness for IO-awareness to exploit there.
 An op is a factory: op(case) -> zero-arg callable that runs one forward. Add
 new ops with @register("name"). Registered: torch_dense (cuBLAS), triton_dense
 (our autotuned dense Triton kernel), tillet_dds (vendored IO-aware kernel, dense
-X times block-sparse W), blocksparse_v2 (ours, same operands as tillet_dds).
+X times block-sparse W), blocksparse_v2 (ours, same operands as tillet_dds),
+blocksparse_tma (ours, Hopper experiment: dense-layout W, TMA loads by block coordinate).
 
 Only the *forward* matmul is timed. The layout and compressed operand are built
 once per case, outside the timed callable, exactly as a sparsified layer holds
@@ -139,6 +140,22 @@ def _blocksparse_v2(case: BenchCase):
     return lambda: mm(x4, w_vals)
 
 
+@register("blocksparse_tma")
+def _blocksparse_tma(case: BenchCase):
+    """Hopper experiment: dense-layout W plus a block index, TMA box loads per kept block."""
+    from spartan.kernels.blocksparse_tma import WeightIndex, dense_times_blocksparse_weight
+    from spartan.layers.masks import generate_block_layout, layout_to_mask
+
+    x, w = case.make_inputs()
+    layout = generate_block_layout(case.N, case.K, case.block_size, case.sparsity, case.seed)
+    if layout.sum() == 0:
+        layout[0, 0] = 1
+    w_masked = (w * layout_to_mask(layout, case.block_size).to(w.device, w.dtype)).contiguous()
+    index = WeightIndex(layout, case.block_size, x.device)
+    out = torch.empty((case.M, case.N), dtype=x.dtype, device=x.device)
+    return lambda: dense_times_blocksparse_weight(x, w_masked, index, out=out)
+
+
 def useful_tflops(case: BenchCase, ms: float) -> float:
     flops = 2 * case.M * case.K * case.N * (1.0 - case.sparsity)
     return flops / (ms * 1e-3) / 1e12
@@ -162,6 +179,9 @@ def best_config(name: str) -> str:
         elif name == "blocksparse_v2":
             from spartan.kernels import blocksparse_v2
             cfg = blocksparse_v2._triton().dense_times_bsr.best_config
+        elif name == "blocksparse_tma":
+            from spartan.kernels import blocksparse_tma
+            cfg = blocksparse_tma._triton().kernel.best_config
         else:
             return ""
         return str(cfg).replace(", ", ",").replace(": ", "=")
