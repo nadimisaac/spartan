@@ -16,10 +16,13 @@ diagnostic: the op is compute-bound or cache-resident at that cell, i.e. there
 is no memory-boundedness for IO-awareness to exploit there.
 
 An op is a factory: op(case) -> zero-arg callable that runs one forward. Add
-new ops with @register("name"). TODO(you): register "tillet_dds" (compress a
-masked weight to block values + build blocksparse_tillet.matmul(layout, block,
-"dds", device) — mirror the course repo's wrapper gymnastics) and later
-"blocksparse_v2".
+new ops with @register("name"). Registered: torch_dense (cuBLAS), triton_dense
+(our autotuned dense Triton kernel), tillet_dds (vendored IO-aware kernel, dense
+X times block-sparse W), blocksparse_v2 (ours, same operands as tillet_dds).
+
+Only the *forward* matmul is timed. The layout and compressed operand are built
+once per case, outside the timed callable, exactly as a sparsified layer holds
+them between steps.
 """
 
 from __future__ import annotations
@@ -81,8 +84,55 @@ def _triton_dense(case: BenchCase):
     return lambda: matmul(x, wt)
 
 
-# TODO(you): @register("tillet_dds") — see module docstring.
-# TODO(you): @register("blocksparse_v2") — once its forward kernel lands.
+def compress_blocks(dense: torch.Tensor, layout: torch.Tensor, block: int) -> torch.Tensor:
+    """Stack the kept (block x block) tiles of `dense` in row-major block order -> (nnz, block, block).
+
+    This is the compressed-operand format both the vendored kernel and blocksparse_v2
+    consume: block b of the output is the b-th nonzero of `layout` scanned row-major.
+    Vectorized version of the loop in tests/gpu/test_blocksparse_tillet.py::_compress_t.
+    """
+    rows, cols = layout.shape
+    tiles = dense.view(rows, block, cols, block).permute(0, 2, 1, 3)  # (rows, cols, block, block)
+    return tiles[layout.bool()].contiguous()
+
+
+def _sparse_weight_operands(case: BenchCase):
+    """Shared setup for the IO-aware ops: x, transposed layout, compressed W^T blocks.
+
+    Convention (same as the GPU test): the weight W is (N, K) = (out, in) and the
+    layout is blocked on W's grid, (N/bs, K/bs). The kernels compute X @ B with B
+    (K, N), so they take layout.t() and the kept blocks of (W*mask).t().
+    """
+    from spartan.layers.masks import generate_block_layout, layout_to_mask
+
+    x, w = case.make_inputs()
+    layout = generate_block_layout(case.N, case.K, case.block_size, case.sparsity, case.seed)
+    if layout.sum() == 0:
+        layout[0, 0] = 1  # the compressed operand cannot be empty
+    mask = layout_to_mask(layout, case.block_size).to(w.device, w.dtype)
+    layout_t = layout.t().contiguous()
+    w_t_vals = compress_blocks((w * mask).t().contiguous(), layout_t, case.block_size)
+    return x, layout_t.to(w.device), w_t_vals.unsqueeze(0).contiguous()
+
+
+@register("tillet_dds")
+def _tillet_dds(case: BenchCase):
+    from spartan.kernels.blocksparse_tillet import matmul  # lazy: triton required
+
+    x, layout_t, w_vals = _sparse_weight_operands(case)
+    mm = matmul(layout_t.unsqueeze(0), case.block_size, "dds", x.device)
+    x4 = x.view(1, 1, case.M, case.K)
+    return lambda: mm(x4, w_vals)
+
+
+@register("blocksparse_v2")
+def _blocksparse_v2(case: BenchCase):
+    from spartan.kernels.blocksparse_v2 import matmul  # lazy: triton required
+
+    x, layout_t, w_vals = _sparse_weight_operands(case)
+    mm = matmul(layout_t.unsqueeze(0), case.block_size, "dds", x.device)
+    x4 = x.view(1, 1, case.M, case.K)
+    return lambda: mm(x4, w_vals)
 
 
 def useful_tflops(case: BenchCase, ms: float) -> float:

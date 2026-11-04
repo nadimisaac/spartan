@@ -1,0 +1,11 @@
+# Smoke version of the kernel sweep: Qwen3-1.7B shapes only, a few cells per axis.
+# Run this first on a new GPU box to validate the pipeline end to end (minutes, not
+# hours); then run kernel_sweep.yaml. Same schema as kernel_sweep.yaml.
+shapes:
+  - { name: qwen3_1p7b_gate_up, K: 2048, N: 6144 }
+  - { name: qwen3_1p7b_down, K: 6144, N: 2048 }
+M: [1, 256, 4096]
+sparsity: [0.0, 0.5]
+block_size: [16, 64, 128]
+dtype: [bf16]
+seed: 0
