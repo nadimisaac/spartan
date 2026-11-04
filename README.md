@@ -20,9 +20,12 @@ src/spartan/
 ├── layers/      masks + block-pruning scores · four linear impls (the experimental
 │                conditions) · SwiGLU MLP
 ├── bench/       kernel sweep harness (GEMM microbenchmarks) · roofline model
-├── models/      patch sparse MLPs into HF Qwen3-1.7B
-├── data/        tokenized calibration / eval / timing-loop data
-└── training/    minimal timing loop, metadata-validated checkpoints
+├── models/      patch sparse MLPs into HF Qwen3-1.7B; one-shot block pruning
+├── data/        WikiText-2 / FineWeb-Edu windows, perplexity
+└── training/    CUDA-event step timing, metadata-validated checkpoints
+scripts/         prune_eval.py (quality study) · train_timing.py (timing loop)
+configs/bench/   kernel_sweep.yaml (full grid) · kernel_sweep_quick.yaml (smoke)
+docs/            REBUILD_PLAN.md · motivation.md · kernel-notes.md · gpu-session-checklist.md
 ```
 
 ## Setup
@@ -41,16 +44,19 @@ the kernel sweep on A100/H100, our own block-sparse kernel
 (`blocksparse_v2`) against the vendored Tillet baseline, a one-shot block-pruning
 quality study on Qwen3-1.7B, training-step timing, and a report.
 
-Unimplemented modules carry their spec in the module docstring, and the tests in
-`tests/` and `tests/gpu/` are the executable version of each spec, marked
-`xfail(raises=NotImplementedError)` until the implementation lands. Spec tests
-are never weakened to make code pass. Lab notes go in
-[docs/kernel-notes.md](docs/kernel-notes.md), one entry per kernel milestone.
+Everything is implemented and passes its CPU spec; the Triton kernel bodies and the
+GPU tests were written without a GPU and are validated in the first GPU session
+([docs/gpu-session-checklist.md](docs/gpu-session-checklist.md)). The block-sparse
+kernel (`kernels/blocksparse_v2.py`) and the four layer implementations have a
+pure-torch backend, so their autograd and checkpoint logic is tested on a laptop
+(`tests/`); `tests/gpu/` adds the Triton kernels. Spec tests are never weakened to
+make code pass. Lab notes go in [docs/kernel-notes.md](docs/kernel-notes.md).
 
 ```
-uv run pytest             # CPU-safe suite (GPU tests self-skip)
-uv run pytest tests/gpu   # on a CUDA box with `uv sync --extra gpu`
+uv run pytest                      # CPU-safe suite (GPU tests self-skip)
+uv run pytest tests/gpu            # on a CUDA box with `uv sync --extra gpu`
 uv run ruff check .
+uv sync --extra research           # transformers + datasets for the model scripts
 ```
 
 ## Attribution
