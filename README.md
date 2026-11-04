@@ -44,13 +44,19 @@ the kernel sweep on A100/H100, our own block-sparse kernel
 (`blocksparse_v2`) against the vendored Tillet baseline, a one-shot block-pruning
 quality study on Qwen3-1.7B, training-step timing, and a report.
 
-Everything is implemented and passes its CPU spec; the Triton kernel bodies and the
-GPU tests were written without a GPU and are validated in the first GPU session
-([docs/gpu-session-checklist.md](docs/gpu-session-checklist.md)). The block-sparse
-kernel (`kernels/blocksparse_v2.py`) and the four layer implementations have a
-pure-torch backend, so their autograd and checkpoint logic is tested on a laptop
-(`tests/`); `tests/gpu/` adds the Triton kernels. Spec tests are never weakened to
-make code pass. Lab notes go in [docs/kernel-notes.md](docs/kernel-notes.md).
+Everything is implemented and passes its spec on CPU and on GPU (A100 and H100,
+first GPU session 2026-11-04; see the plan's
+[§12.6 status](docs/REBUILD_PLAN.md#126-status-after-the-first-gpu-night-2026-11-04)).
+Results so far: the kernel sweeps and roofline joins for both GPUs, training-step
+timing on H100, and a pruning study that found one-shot block pruning of
+Qwen3-1.7B collapses at 50% and is rescued only partly by a block-row least-squares
+refit; all CSVs are under `results/`. The block-sparse kernel
+(`kernels/blocksparse_v2.py`) and the four layer implementations have a pure-torch
+backend, so their autograd and checkpoint logic is tested on a laptop (`tests/`);
+`tests/gpu/` adds the Triton kernels. Spec tests are never weakened to make code
+pass. Lab notes go in [docs/kernel-notes.md](docs/kernel-notes.md); GPU sessions
+are run unattended through `scripts/gpu.py`
+([docs/gpu-session-checklist.md](docs/gpu-session-checklist.md)).
 
 ```
 uv run pytest                      # CPU-safe suite (GPU tests self-skip)
