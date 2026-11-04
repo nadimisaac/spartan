@@ -115,7 +115,7 @@ def _triton():
     def _configs():
         cfgs = []
         for tm, tn, tk, w, st in itertools.product(
-            (16, 64, 128, 256), (32, 64, 128), (16, 32, 64), (4, 8), (3, 4)
+            (16, 64, 128, 256), (16, 32, 64, 128), (16, 32, 64), (4, 8), (3, 4)
         ):
             cfgs.append(triton.Config(
                 {"TILE_M": tm, "TILE_N": tn, "TILE_K": tk, "GROUP_M": 8},
