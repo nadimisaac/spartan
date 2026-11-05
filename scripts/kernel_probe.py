@@ -51,7 +51,7 @@ DXS_DEFAULT = {
 SDD_BLOCKS_DEFAULT = {"TILE_M": [32, 64, 128], "TILE_I": [32, 64, 128], "NB": [1, 2, 4],
                       "num_warps": [4, 8], "num_stages": [3, 4]}
 SDD_DEFAULT = {"TILE_M": [32, 64, 128], "TILE_I": [32, 64, 128], "TILE_J": [64, 128, 256],
-               "J_FAST": [0], "SPLIT_M": [1], "num_warps": [4, 8], "num_stages": [3, 4]}
+               "J_FAST": [0], "CHUNK_ROWS": [0], "num_warps": [4, 8], "num_stages": [3, 4]}
 
 
 def parse_grid(text: str | None, default: dict) -> dict:
@@ -69,13 +69,16 @@ def expand(grid: dict) -> list[dict]:
     return [dict(zip(keys, vals)) for vals in itertools.product(*(grid[k] for k in keys))]
 
 
+MAX_PER_THREAD = 128  # fp32 accumulator elements per thread before registers spill
+
+
 def dxs_ok(cfg: dict, block: int, decode: bool, atomic: bool) -> bool:
     if cfg["TILE_N"] > block:
         return False
     if cfg.get("SCALAR_INDEX") and block % cfg["TILE_K"]:
         return False  # the kernel would fall back to the vector-index form: a duplicate
     per_thread = cfg["TILE_M"] * cfg["TILE_N"] // (32 * cfg["num_warps"])
-    if per_thread > 128:
+    if per_thread > MAX_PER_THREAD:
         return False
     if decode:
         return atomic or cfg["SPLIT_K"] == 1
@@ -111,12 +114,16 @@ def main() -> None:
     p.add_argument("--sdd-form", choices=["gather", "blocks"], default="gather")
     p.add_argument("--autotuned-only", action="store_true",
                    help="time only the autotuner's pick (for sweeps over M, sparsity or shape)")
+    p.add_argument("--max-per-thread", type=int, default=128,
+                   help="skip forward configs with more accumulator elements per thread than this")
     p.add_argument("--repeats", type=int, default=12)
     p.add_argument("--top", type=int, default=6)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", default="results/kernel_probe.csv")
     args = p.parse_args()
 
+    global MAX_PER_THREAD
+    MAX_PER_THREAD = args.max_per_thread
     decode = args.regime == "decode"
     ms_list = args.m or ([1, 16] if decode else [8192])
     products = args.products or (["forward"] if decode else ["forward", "input_grad", "weight_grad"])

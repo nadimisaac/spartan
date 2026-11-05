@@ -192,6 +192,7 @@ def _triton():
         PREFETCH_INDEX: tl.constexpr,
         SCALAR_INDEX: tl.constexpr, A_CONTIG: tl.constexpr, S_T: tl.constexpr,
         TRANS_DOT: tl.constexpr, DENSE_INDEX: tl.constexpr,
+        UNMASKED: tl.constexpr, M_POW2: tl.constexpr,
     ):
         # out[m, r*BS + i] = sum over kept blocks (r, j_blk) of A[m, j_blk*BS + jj] * S_blk[i, jj]
         SUB: tl.constexpr = BS // TILE_N  # output sub-tiles per block-row
@@ -239,6 +240,14 @@ def _triton():
             acc = tl.zeros((TILE_N, TILE_M), dtype=tl.float32)
         else:
             acc = tl.zeros((TILE_M, TILE_N), dtype=tl.float32)
+        # Load masks are only needed for ragged shapes. M_POW2 is the largest power of two
+        # dividing M (capped), so M_POW2 % TILE_M == 0 means no row tile hangs over; and a
+        # block-row's compacted length is a multiple of BS, so when TILE_K divides BS no K
+        # tile hangs over either. UNMASKED drops the masks in those cases: a mask that
+        # varies along a tile's last dimension keeps the compiler from proving that a
+        # 16-byte load is all-or-nothing.
+        MASK_M: tl.constexpr = (not UNMASKED) or (M_POW2 % TILE_M != 0)
+        MASK_K: tl.constexpr = (not UNMASKED) or (BS % TILE_K != 0)
         # The A and S addresses of a K step depend on the index vectors loaded in that
         # step, and the pipeliner does not pull those loads forward (measured on the
         # TMA kernel, kernel-notes 2026-11-04). PREFETCH_INDEX loads the next step's
@@ -305,15 +314,23 @@ def _triton():
                     a_cols = offs_ck
                 else:
                     a_cols = j_blk * BS + jj
-                a = tl.load(
-                    a_rows + a_cols[None, :] * stride_aj,
-                    mask=mask_m[:, None] & mask_k[None, :], other=0.0,
-                )
+                a_ptrs = a_rows + a_cols[None, :] * stride_aj
+                if MASK_M and MASK_K:
+                    a = tl.load(a_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0)
+                elif MASK_M:
+                    a = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
+                elif MASK_K:
+                    a = tl.load(a_ptrs, mask=mask_k[None, :], other=0.0)
+                else:
+                    a = tl.load(a_ptrs)
                 s_ptrs = (
                     S + b_id[:, None].to(tl.int64) * (BS * BS)
                     + jj[:, None] * s_j + offs_i[None, :] * s_i
                 )
-                s = tl.load(s_ptrs, mask=mask_k[:, None], other=0.0)
+                if MASK_K:
+                    s = tl.load(s_ptrs, mask=mask_k[:, None], other=0.0)
+                else:
+                    s = tl.load(s_ptrs)
                 if TRANS_DOT:
                     acc = tl.dot(tl.trans(s), tl.trans(a), acc)
                 else:
@@ -331,31 +348,34 @@ def _triton():
         )
         if ATOMIC:
             tl.atomic_add(out_ptrs, acc, mask=mask_m[:, None])
-        else:
+        elif MASK_M:
             tl.store(out_ptrs, acc.to(OUT.dtype.element_ty), mask=mask_m[:, None])
+        else:
+            tl.store(out_ptrs, acc.to(OUT.dtype.element_ty))
 
     # ---- sparse = dense^T x dense (weight gradient) --------------------------------
 
     @triton.jit
     def _bsr_from_dense_kernel(
-        A, B, S, PTR, IDX, BID,
-        M, RI,
+        A, B, S, SCR, PTR, IDX, BID,
+        M_BEGIN, M_END, ROWS, RI,
         stride_az, stride_am, stride_ai,
         stride_bz, stride_bm, stride_bj,
         stride_sz, s_i, s_j,
-        BS: tl.constexpr, ATOMIC: tl.constexpr,
+        BS: tl.constexpr, ACCUM: tl.constexpr,
         TILE_M: tl.constexpr, TILE_I: tl.constexpr, TILE_J: tl.constexpr,
-        J_FAST: tl.constexpr, SPLIT_M: tl.constexpr,
+        J_FAST: tl.constexpr,
     ):
         # S_blk[i, jj] for kept block (r, j_blk) = sum_m A[m, r*BS + i] * B[m, j_blk*BS + jj]
         #
-        # ATOMIC: the M range is cut into SPLIT_M chunks along the slowest grid axis, one
-        # program per (output tile, chunk), each adding its fp32 partial sum into S (an
-        # fp32 scratch the wrapper zeroes and casts afterwards). Two reasons. Without it
-        # a program's loop over all of M is serial, so once there are fewer output tiles
-        # than the SMs can run at once (high sparsity) the kernel's time is one program's
-        # loop and stops falling with density. And the programs of one chunk read the
-        # same M window of A and B, which then fits in L2.
+        # One launch sums rows [M_BEGIN, M_END). ACCUM says what happens to the tile:
+        #   0  the launch covers all of M: store to S in its dtype (the single-launch form)
+        #   1  first chunk of several:     store the fp32 partial sum to the scratch SCR
+        #   2  a middle chunk:             SCR += partial sum
+        #   3  the last chunk:             S = (SCR + partial sum) in S's dtype
+        # Launches run one after another and each output tile belongs to one program, so
+        # the read-modify-write needs no atomics (atomic split-M was 1.5-2x slower: A100,
+        # 2026-11-05). ROWS, the nominal rows per launch, is only the autotuner's key.
         SUB: tl.constexpr = BS // TILE_I
         # Launch order. J_FAST = 1 puts the compacted-column tile on the fast grid axis, so
         # programs that run together share one block-row's A column strip.
@@ -365,9 +385,7 @@ def _triton():
         else:
             pid_i = tl.program_id(0)
             pid_j = tl.program_id(1)
-        zs = tl.program_id(2)
-        z = zs // SPLIT_M
-        split = zs % SPLIT_M
+        z = tl.program_id(2)
         r = pid_i // SUB
         sub = pid_i % SUB
 
@@ -377,10 +395,6 @@ def _triton():
         cj0 = pid_j * TILE_J
         if cj0 >= length:
             return
-        # chunk is a multiple of TILE_M, so tiles never straddle two chunks
-        chunk = tl.cdiv(tl.cdiv(M, SPLIT_M), TILE_M) * TILE_M
-        m_begin = split * chunk
-        m_end = tl.minimum(m_begin + chunk, M)
 
         offs_cj = cj0 + tl.arange(0, TILE_J)
         mask_j = offs_cj < length
@@ -395,11 +409,12 @@ def _triton():
         A += z.to(tl.int64) * stride_az
         B += z.to(tl.int64) * stride_bz
         S += z.to(tl.int64) * stride_sz
+        SCR += z.to(tl.int64) * stride_sz
 
         acc = tl.zeros((TILE_I, TILE_J), dtype=tl.float32)
-        for m0 in range(m_begin, m_end, TILE_M):
+        for m0 in range(M_BEGIN, M_END, TILE_M):
             offs_m = m0 + tl.arange(0, TILE_M)
-            mask_m = offs_m < m_end
+            mask_m = offs_m < M_END
             a = tl.load(
                 A + offs_m[:, None].to(tl.int64) * stride_am + offs_i[None, :] * stride_ai,
                 mask=mask_m[:, None], other=0.0,
@@ -410,14 +425,17 @@ def _triton():
             )
             acc = tl.dot(tl.trans(a), b, acc)
 
-        s_ptrs = (
-            S + b_id[None, :].to(tl.int64) * (BS * BS)
-            + i_in[:, None] * s_i + jj[None, :] * s_j
-        )
-        if ATOMIC:
-            tl.atomic_add(s_ptrs, acc, mask=mask_j[None, :])
+        tile = b_id[None, :].to(tl.int64) * (BS * BS) + i_in[:, None] * s_i + jj[None, :] * s_j
+        mask_t = mask_j[None, :]
+        if ACCUM == 0:
+            tl.store(S + tile, acc.to(S.dtype.element_ty), mask=mask_t)
+        elif ACCUM == 1:
+            tl.store(SCR + tile, acc, mask=mask_t)
+        elif ACCUM == 2:
+            tl.store(SCR + tile, tl.load(SCR + tile, mask=mask_t, other=0.0) + acc, mask=mask_t)
         else:
-            tl.store(s_ptrs, acc.to(S.dtype.element_ty), mask=mask_j[None, :])
+            total = tl.load(SCR + tile, mask=mask_t, other=0.0) + acc
+            tl.store(S + tile, total.to(S.dtype.element_ty), mask=mask_t)
 
     # ---- weight gradient, whole-block form -----------------------------------------
 
@@ -528,9 +546,21 @@ def _triton():
         ):
             for sk in ((1, 4, 16) if tm == 16 else (1,)):
                 cfgs.append(triton.Config(
-                    {"TILE_M": tm, "TILE_N": tn, "TILE_K": tk, "GROUP_M": 8, "SPLIT_K": sk},
+                    {"TILE_M": tm, "TILE_N": tn, "TILE_K": tk, "GROUP_M": 8, "SPLIT_K": sk,
+                     "TRANS_DOT": 0},
                     num_warps=w, num_stages=st,
                 ))
+        # Transposed product, acc^T (TILE_N, TILE_M) += S_tile^T @ A_tile^T, on tall tiles.
+        # On H100 the 512 x 64 tile in this form is 12-20% faster than the best plain tile
+        # at block 64 (forward 1.04 -> 0.92x cuBLAS at 50% sparsity, input gradient
+        # 1.15 -> 0.93x), and 256 x 128 about 5% at block 128; on A100 it is slower
+        # (0.83 vs 0.71x), so it is an autotuned choice, not a default (2026-11-05).
+        for tm, tn, tk, st in itertools.product((256, 512), (64, 128), (32, 64), (3, 4)):
+            cfgs.append(triton.Config(
+                {"TILE_M": tm, "TILE_N": tn, "TILE_K": tk, "GROUP_M": 8, "SPLIT_K": 1,
+                 "TRANS_DOT": 1},
+                num_warps=8, num_stages=st,
+            ))
         return cfgs
 
     def _dxs_prune(configs, named_args, **kwargs):
@@ -567,12 +597,12 @@ def _triton():
 
     def _sdd_configs():
         return [
-            triton.Config({"TILE_M": tm, "TILE_I": ti, "TILE_J": tj, "J_FAST": 0, "SPLIT_M": sm},
+            triton.Config({"TILE_M": tm, "TILE_I": ti, "TILE_J": tj, "J_FAST": 0},
                           num_warps=w, num_stages=st)
             # TILE_J = 256 is there for block 64: TILE_I is capped at the block, and the
             # 64 x 256 tile is 10-15% faster than 64 x 128 on A100 (paired probe, 2026-11-05).
-            for tm, ti, tj, w, st, sm in itertools.product(
-                (32, 64, 128), (16, 32, 64, 128), (32, 64, 128, 256), (4, 8), (3, 4), (1, 4, 8, 16)
+            for tm, ti, tj, w, st in itertools.product(
+                (32, 64, 128), (16, 32, 64, 128), (32, 64, 128, 256), (4, 8), (3, 4)
             )
         ]
 
@@ -601,14 +631,12 @@ def _triton():
 
     def _sdd_prune(configs, named_args, **kwargs):
         args = {**named_args, **kwargs}
-        BS, atomic = args["BS"], args["ATOMIC"]
+        BS = args["BS"]
         keep = []
         for c in configs:
             k = c.kwargs
             if k["TILE_I"] > BS:
                 continue
-            if (k["SPLIT_M"] > 1) != bool(atomic):
-                continue  # split-M needs the atomic scratch, and the scratch is only worth it split
             per_thread = k["TILE_I"] * k["TILE_J"] // (32 * c.num_warps)
             if per_thread > 128 or per_thread < 8:
                 continue
@@ -646,7 +674,8 @@ def _triton():
         nw, ns = int(kv.pop("num_warps", 4)), int(kv.pop("num_stages", 3))
         if env_name == "SPARTAN_V2_SDD_CONFIG":
             kv.setdefault("J_FAST", 0)
-            kv.setdefault("SPLIT_M", 1)
+        if env_name == "SPARTAN_V2_CONFIG":
+            kv.setdefault("TRANS_DOT", 0)
         return [triton.Config({k: int(v) for k, v in kv.items()}, num_warps=nw, num_stages=ns)]
 
     # Autotune key: one tune per (rows, block-rows of the sparse operand, block,
@@ -666,9 +695,8 @@ def _triton():
     pinned_sdd = _pinned("SPARTAN_V2_SDD_CONFIG")
     bsr_from_dense = triton.autotune(
         configs=pinned_sdd or _sdd_configs(),
-        key=["M", "RI", "BS", "ATOMIC"],
+        key=["ROWS", "RI", "BS"],
         prune_configs_by=None if pinned_sdd else {"early_config_prune": _sdd_prune},
-        reset_to_zero=["S"],  # the atomic path accumulates; keep tuning runs honest
         **autotune_kwargs,
     )(_bsr_from_dense_kernel)
 
@@ -705,6 +733,9 @@ PREFETCH_MIN_BLOCKS_PER_ROW = 8
 # Scalar-index contiguous loads in the forward kernel whenever TILE_K divides the block
 # ("1"), or the vector-index gather everywhere ("0"). See the kernel body.
 SCALAR_INDEX = __import__("os").environ.get("SPARTAN_V2_SCALAR_INDEX", "0") == "1"
+# Drop load and store masks in the forward kernel where the shapes make them all-true
+# (see the kernel body). "0" keeps every mask.
+UNMASKED_LOADS = __import__("os").environ.get("SPARTAN_V2_UNMASKED", "0") == "1"
 # Explicit-config override for scripts/kernel_probe.py: when a kernel's entry is a dict of
 # constexprs plus num_warps / num_stages, the wrapper launches the un-tuned kernel with
 # exactly that config instead of the autotuner's pick. None (the default) = autotune.
@@ -713,9 +744,11 @@ CONFIG_OVERRIDE: dict = {"dense_times_bsr": None, "bsr_from_dense": None,
 # Weight-gradient kernel form: "gather" (compacted-column tile, the original) or "blocks"
 # (whole kept blocks per program, contiguous loads; see _bsr_from_dense_blocks_kernel).
 SDD_FORM = __import__("os").environ.get("SPARTAN_V2_SDD_FORM", "gather")
-# Weight-gradient split over M with atomic fp32 partial sums ("1"), or one program per
-# output tile looping over all of M ("0"). See _bsr_from_dense_kernel.
-SDD_ATOMIC = __import__("os").environ.get("SPARTAN_V2_SDD_ATOMIC", "0")
+# Weight-gradient row blocking: sum M in chunks of this many rows, one launch per chunk,
+# partial sums carried in an fp32 scratch (0 = one launch over all of M). A chunk's rows
+# of both dense operands then fit in L2 while every output tile reads them. See
+# _bsr_from_dense_kernel.
+SDD_CHUNK_ROWS = int(__import__("os").environ.get("SPARTAN_V2_SDD_CHUNK_ROWS", "0"))
 _sm_count_cache: dict = {}
 
 
@@ -769,10 +802,11 @@ def dense_times_bsr(A, vals, index: BSRIndex, s_i, s_j, out, block, backend="tri
     consts = dict(
         BS=block, ATOMIC=atomic, PREFETCH_INDEX=prefetch,
         SCALAR_INDEX=SCALAR_INDEX and (s_i, s_j) in ((1, block), (block, 1)),
-        A_CONTIG=A.stride(2) == 1, S_T=s_i == block and block > 1, TRANS_DOT=False,
-        DENSE_INDEX=False,
+        A_CONTIG=A.stride(2) == 1, S_T=s_i == block and block > 1,
+        DENSE_INDEX=False, UNMASKED=UNMASKED_LOADS, M_POW2=min(M & -M, 1024),
     )
-    consts.update(override or {})
+    if override:  # an explicit config bypasses the autotuner, which otherwise sets TRANS_DOT
+        consts = {"TRANS_DOT": 0, **consts, **override}
     kernel[grid](
         A, vals, target, index.ptr, index.idx, index.bid,
         M, index.n_rows, index.max_nnz * block,
@@ -816,30 +850,27 @@ def bsr_from_dense(A, B, index: BSRIndex, s_i, s_j, vals_out, block, backend="tr
     def grid(meta):
         n_i = index.n_rows * (block // meta["TILE_I"])
         n_j = t.triton.cdiv(max(index.max_nnz, 1) * block, meta["TILE_J"])
-        return (n_j, n_i, Z * meta["SPLIT_M"]) if meta["J_FAST"] else (n_i, n_j, Z * meta["SPLIT_M"])
+        return (n_j, n_i, Z) if meta["J_FAST"] else (n_i, n_j, Z)
 
-    override = CONFIG_OVERRIDE["bsr_from_dense"]
-    atomic = override.get("SPLIT_M", 1) > 1 if override else SDD_ATOMIC == "1"
-    target = vals_out
-    if atomic:
-        # split-M partial sums land in fp32 via atomics; cast into the real output after
-        target = torch.zeros(vals_out.shape, dtype=torch.float32, device=vals_out.device)
+    override = dict(CONFIG_OVERRIDE["bsr_from_dense"] or {})
+    chunk_rows = override.pop("CHUNK_ROWS", SDD_CHUNK_ROWS)
     kernel = t.bsr_from_dense.fn if override else t.bsr_from_dense
-    consts = dict(BS=block, ATOMIC=atomic)
-    consts.update(override or {})
     if override:
-        consts.setdefault("SPLIT_M", 1)
-        consts.setdefault("J_FAST", 0)
-    kernel[grid](
-        A, B, target, index.ptr, index.idx, index.bid,
-        M, index.n_rows,
-        A.stride(0), A.stride(1), A.stride(2),
-        B.stride(0), B.stride(1), B.stride(2),
-        target.stride(0), s_i, s_j,
-        **consts,
-    )
-    if atomic:
-        vals_out.copy_(target)
+        override.setdefault("J_FAST", 0)
+    bounds = list(range(0, M, chunk_rows)) + [M] if 0 < chunk_rows < M else [0, M]
+    chunked = len(bounds) > 2
+    # fp32 partial sums between launches; never read before the first chunk writes it
+    scratch = torch.empty(vals_out.shape, dtype=torch.float32, device=vals_out.device) if chunked else vals_out
+    for c in range(len(bounds) - 1):
+        accum = 0 if not chunked else 1 if c == 0 else 3 if c == len(bounds) - 2 else 2
+        kernel[grid](
+            A, B, vals_out, scratch, index.ptr, index.idx, index.bid,
+            bounds[c], bounds[c + 1], chunk_rows if chunked else M, index.n_rows,
+            A.stride(0), A.stride(1), A.stride(2),
+            B.stride(0), B.stride(1), B.stride(2),
+            vals_out.stride(0), s_i, s_j,
+            BS=block, ACCUM=accum, **override,
+        )
     return vals_out
 
 
