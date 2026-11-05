@@ -8,13 +8,17 @@ Two regimes:
 
   train   M = batch x seq rows. Products: forward, input_grad, weight_grad for the
           gate/up shape (hidden -> inter) and the down shape (inter -> hidden).
-          Timed with CUDA events around single calls.
-Every timing follows a warm-up under continuous load (spartan.bench.timing): a GPU
-that idled through a compile runs ~24% slow for its first few hundred milliseconds.
-  decode  M <= 16 rows, forward only. Timed by replaying a CUDA graph of calls that
-          rotate through distinct copies of the weight (> 256 MB in total), so the
-          number is GPU time per call with no Python launch cost and no weight
-          left in L2 from the previous call: the conditions of a real decode step.
+  decode  M <= 16 rows, forward only. The captured calls rotate through distinct
+          copies of the weight (> 256 MB in total), so no weight is left in L2 from
+          the previous call: the conditions of a real decode step.
+
+Every number is a paired one (spartan.bench.timing): a captured CUDA graph of the
+kernel is replayed in alternation with one of the cuBLAS product on the same operands,
+after a warm-up under continuous load, so both see the same GPU clock state and neither
+includes a Python launch. The autotuner's pick is timed first and last in each group
+(the spread is the noise floor), and every explicit config's output is checked against
+it. The autotuner keys on shape but not sparsity, so in a multi-sparsity run the
+"autotuned" rows after the first sparsity reuse the first one's pick.
 
     uv run python scripts/kernel_probe.py --regime train --blocks 64 --out results/probe_train.csv
     uv run python scripts/kernel_probe.py --regime decode --hidden 4096 --inter 12288 \
@@ -40,7 +44,7 @@ from spartan.kernels import blocksparse_v2 as v2
 from spartan.layers.linear import build_linear
 
 FIELDS = ["gpu", "regime", "product", "shape", "M", "K", "N", "block_size", "sparsity", "mode",
-          "config", "ms", "cublas_ms", "x_cublas", "gbps", "tflops", "error"]
+          "config", "ms", "cublas_ms", "x_cublas", "gbps", "tflops", "error", "tuner_ms"]
 
 DXS_DEFAULT = {
     "train": {"TILE_M": [64, 128, 256], "TILE_N": [32, 64, 128], "TILE_K": [32, 64, 128],
@@ -48,10 +52,8 @@ DXS_DEFAULT = {
     "decode": {"TILE_M": [16], "TILE_N": [16, 32, 64, 128], "TILE_K": [32, 64, 128],
                "GROUP_M": [8], "SPLIT_K": [1, 4, 16], "num_warps": [4], "num_stages": [3, 4]},
 }
-SDD_BLOCKS_DEFAULT = {"TILE_M": [32, 64, 128], "TILE_I": [32, 64, 128], "NB": [1, 2, 4],
-                      "num_warps": [4, 8], "num_stages": [3, 4]}
 SDD_DEFAULT = {"TILE_M": [32, 64, 128], "TILE_I": [32, 64, 128], "TILE_J": [64, 128, 256],
-               "J_FAST": [0], "CHUNK_ROWS": [0], "num_warps": [4, 8], "num_stages": [3, 4]}
+               "num_warps": [4, 8], "num_stages": [3, 4]}
 
 
 def parse_grid(text: str | None, default: dict) -> dict:
@@ -75,8 +77,6 @@ MAX_PER_THREAD = 128  # fp32 accumulator elements per thread before registers sp
 def dxs_ok(cfg: dict, block: int, decode: bool, atomic: bool) -> bool:
     if cfg["TILE_N"] > block:
         return False
-    if cfg.get("SCALAR_INDEX") and block % cfg["TILE_K"]:
-        return False  # the kernel would fall back to the vector-index form: a duplicate
     per_thread = cfg["TILE_M"] * cfg["TILE_N"] // (32 * cfg["num_warps"])
     if per_thread > MAX_PER_THREAD:
         return False
@@ -88,8 +88,6 @@ def dxs_ok(cfg: dict, block: int, decode: bool, atomic: bool) -> bool:
 def sdd_ok(cfg: dict, block: int) -> bool:
     if cfg["TILE_I"] > block:
         return False
-    if "NB" in cfg:
-        return cfg["NB"] * cfg["TILE_I"] * block // (32 * cfg["num_warps"]) <= 128
     per_thread = cfg["TILE_I"] * cfg["TILE_J"] // (32 * cfg["num_warps"])
     return 8 <= per_thread <= 128
 
@@ -111,7 +109,9 @@ def main() -> None:
     p.add_argument("--decode-modes", nargs="+", default=["direct", "atomic"])
     p.add_argument("--dxs-grid", default=None)
     p.add_argument("--sdd-grid", default=None)
-    p.add_argument("--sdd-form", choices=["gather", "blocks"], default="gather")
+    p.add_argument("--tuner-top", type=int, default=0,
+                   help="train regime: instead of a grid, time the autotuner's own N best "
+                        "candidates and record the time the tuner measured for each (tuner_ms)")
     p.add_argument("--autotuned-only", action="store_true",
                    help="time only the autotuner's pick (for sweeps over M, sparsity or shape)")
     p.add_argument("--max-per-thread", type=int, default=128,
@@ -131,9 +131,7 @@ def main() -> None:
     gpu = torch.cuda.get_device_name(0)
     torch.manual_seed(args.seed)
     dxs_grid = parse_grid(args.dxs_grid, DXS_DEFAULT[args.regime])
-    v2.SDD_FORM = args.sdd_form
-    sdd_kernel = "bsr_from_dense_blocks" if args.sdd_form == "blocks" else "bsr_from_dense"
-    sdd_grid = parse_grid(args.sdd_grid, SDD_BLOCKS_DEFAULT if args.sdd_form == "blocks" else SDD_DEFAULT)
+    sdd_grid = parse_grid(args.sdd_grid, SDD_DEFAULT)
     dims = {"gate_up": (args.hidden, args.inter), "down": (args.inter, args.hidden)}
 
     path = Path(args.out)
@@ -155,8 +153,9 @@ def main() -> None:
         print(f"\n{title}  ({len(ok)} timed, {errs} failed)", flush=True)
         shown = [x for x in ok if x["mode"] == "autotuned"] + [x for x in ok if x["mode"] != "autotuned"][: args.top]
         for r in shown:
+            tuner = f"  tuner {r['tuner_ms']:.4f} ms" if r.get("tuner_ms") else ""
             print(f"  {r['mode']:10s} {r['x_cublas']:5.2f}x cuBLAS  {r['ms']:8.4f} ms (cuBLAS {r['cublas_ms']:.4f})"
-                  f"  {r['gbps']:6.0f} GB/s  {r['config']}", flush=True)
+                  f"{tuner}  {r['gbps']:6.0f} GB/s  {r['config']}", flush=True)
 
     def failed(base_row: dict, mode: str, config: str, exc: Exception) -> dict:
         return dict(base_row, mode=mode, config=config, ms=0.0, cublas_ms=0.0, x_cublas=0.0, gbps=0.0,
@@ -216,7 +215,7 @@ def main() -> None:
         calls = {
             "forward": ("dense_times_bsr", lambda: mm._forward(a, vals), lambda: x @ w_dense.t()),
             "input_grad": ("dense_times_bsr", lambda: mm._grad_a(a, vals, dc), lambda: dy @ w_dense),
-            "weight_grad": (sdd_kernel, lambda: mm._grad_b(a, vals, dc), lambda: dy.t() @ x),
+            "weight_grad": ("bsr_from_dense", lambda: mm._grad_b(a, vals, dc), lambda: dy.t() @ x),
         }
         for product in products:
             kernel, sparse_fn, dense_fn = calls[product]
@@ -228,6 +227,21 @@ def main() -> None:
                 cfgs = [c for c in expand(sdd_grid) if sdd_ok(c, bs)]
             if args.autotuned_only:
                 cfgs = []
+            tuner_ms: dict[str, float] = {}
+            if args.tuner_top:
+                # Re-tune this product now and take the tuner's own ranking as the grid, so
+                # its measurement of each candidate sits next to the paired one.
+                tuner = getattr(v2._triton(), kernel)
+                tuner.cache.clear()
+                v2.CONFIG_OVERRIDE[kernel] = None
+                sparse_fn()
+                first = lambda t: float(t[0] if isinstance(t, (list, tuple)) else t)
+                ranked = sorted(tuner.configs_timings.items(), key=lambda kv: first(kv[1]))
+                cfgs = []
+                for c, t in ranked[: args.tuner_top]:
+                    d = {**c.kwargs, "num_warps": c.num_warps, "num_stages": c.num_stages}
+                    cfgs.append(d)
+                    tuner_ms[cfg_str(d)] = first(t)
             # The autotuner's pick is timed first and last: the spread between the two is the
             # run-to-run noise floor for this group.
             want = None
@@ -245,7 +259,8 @@ def main() -> None:
                     t, t_cu = time_paired(sparse_fn, dense_fn, args.repeats)
                     text = str(getattr(v2._triton(), kernel).best_config) if cfg is None else cfg_str(cfg)
                     emit(group, dict(row, mode=label, config=text, ms=t, cublas_ms=t_cu, x_cublas=t / t_cu,
-                                     gbps=0.0, tflops=flops * (1 - sp) / t / 1e9))
+                                     gbps=0.0, tflops=flops * (1 - sp) / t / 1e9,
+                                     tuner_ms=tuner_ms.get(text, "")))
                 except Exception as exc:  # noqa: BLE001
                     emit(group, failed(row, label, "" if cfg is None else cfg_str(cfg), exc))
             v2.CONFIG_OVERRIDE[kernel] = None

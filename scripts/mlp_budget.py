@@ -78,6 +78,33 @@ def _sparse_products(x, dy, layer):
     }
 
 
+def _elementwise(g, u, dh, warmup: int, repeats: int, cuda: bool) -> tuple[float, float]:
+    """(forward ms, backward ms) of SiLU(gate) * up.
+
+    The backward is written out with the kernels autograd runs for it (the multiply
+    for the gate branch, silu_backward, the multiply for the up branch), so that on
+    GPU it can be replayed from a captured graph like everything else here.
+    torch.autograd.grad cannot be captured, and timed call by call it is bound by its
+    Python launches on a fast GPU: 0.31 ms on one H100 pod, 0.85 ms on another whose
+    CPU was slower, for the same 0.2 ms of kernels.
+    """
+    s = F.silu(g)
+    fwd = lambda: F.silu(g) * u
+    bwd = lambda: (torch.ops.aten.silu_backward(dh * u, g), dh * s)
+    if cuda:
+        b, f = time_paired(bwd, fwd, min(repeats, 20))
+        return f, b
+    return _time(fwd, warmup, repeats, cuda)[0], _time(bwd, warmup, repeats, cuda)[0]
+
+
+def _write(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="") as f:
+        wr = csv.DictWriter(f, fieldnames=FIELDS)
+        wr.writeheader()
+        wr.writerows(rows)
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--hidden", type=int, default=2048)
@@ -92,6 +119,9 @@ def main() -> None:
     p.add_argument("--device", default="cuda")
     p.add_argument("--backend", default="triton", choices=["triton", "torch"])
     p.add_argument("--out", default="results/mlp_budget.csv")
+    p.add_argument("--elementwise-only", action="store_true",
+                   help="re-time only the SiLU-multiply rows of an existing --out CSV, "
+                        "taking M, hidden and inter from its rows")
     args = p.parse_args()
 
     cuda = args.device == "cuda"
@@ -100,6 +130,23 @@ def main() -> None:
     torch.manual_seed(args.seed)
     M, H, N_INTER = args.m, args.hidden, args.inter
     dev = args.device
+
+    if args.elementwise_only:
+        path = Path(args.out)
+        with path.open() as f:
+            old = list(csv.DictReader(f))
+        if old[0]["gpu"] != gpu:
+            raise SystemExit(f"{path} was measured on {old[0]['gpu']}, this is {gpu}")
+        M, N_INTER = int(old[0]["M"]), int(old[0]["inter"])
+        g, u, dh = (torch.randn(M, N_INTER, device=dev, dtype=dtype) for _ in range(3))
+        fwd, bwd = _elementwise(g, u, dh, args.warmup, args.repeats, cuda)
+        new = {"activation_forward": fwd, "activation_backward": bwd}
+        for r in old:
+            if r["impl"] == "elementwise":
+                print(f"{path.name}  {r['component']}  {float(r['ms']):.3f} -> {new[r['component']]:.3f} ms")
+                r["ms"] = r["cublas_ms"] = new[r["component"]]
+        _write(path, old)
+        return
 
     x = torch.randn(M, H, device=dev, dtype=dtype)        # MLP input
     h = torch.randn(M, N_INTER, device=dev, dtype=dtype)        # gate/up output, down input
@@ -148,21 +195,13 @@ def main() -> None:
                      _sparse_products(x, dh, layers[0]), _sparse_products(h, dy, layers[1]))
 
     # SiLU(gate) * up and its backward: dense activations, untouched by weight sparsity.
-    g = torch.randn(M, N_INTER, device=dev, dtype=dtype, requires_grad=True)
-    u = torch.randn(M, N_INTER, device=dev, dtype=dtype, requires_grad=True)
-    record("elementwise", 0, 0.0, "activation_forward",
-           _time(lambda: F.silu(g) * u, args.warmup, args.repeats, cuda), 1)
-    out = F.silu(g) * u
-    record("elementwise", 0, 0.0, "activation_backward",
-           _time(lambda: torch.autograd.grad(out, (g, u), dh, retain_graph=True),
-                 args.warmup, args.repeats, cuda), 1)
+    g = torch.randn(M, N_INTER, device=dev, dtype=dtype)
+    u = torch.randn(M, N_INTER, device=dev, dtype=dtype)
+    fwd, bwd = _elementwise(g, u, dh, args.warmup, args.repeats, cuda)
+    record("elementwise", 0, 0.0, "activation_forward", (fwd, 0.0), 1)
+    record("elementwise", 0, 0.0, "activation_backward", (bwd, 0.0), 1)
 
-    path = Path(args.out)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="") as f:
-        wr = csv.DictWriter(f, fieldnames=FIELDS)
-        wr.writeheader()
-        wr.writerows(rows)
+    _write(Path(args.out), rows)
 
     # Summary: one MLP, then all layers, per implementation. Ratios use the cuBLAS time
     # measured in the same alternation as the product, not the standalone cuBLAS rows.
