@@ -44,13 +44,18 @@ the kernel sweep on A100/H100, our own block-sparse kernel
 (`blocksparse_v2`) against the vendored Tillet baseline, a one-shot block-pruning
 quality study on Qwen3-1.7B, training-step timing, and a report.
 
-Everything is implemented and passes its spec on CPU and on GPU (A100 and H100,
-first GPU session 2026-11-04; see the plan's
-[§12.6 status](docs/REBUILD_PLAN.md#126-status-after-the-first-gpu-night-2026-11-04)).
-Results so far: the kernel sweeps and roofline joins for both GPUs (after the
-index-prefetch fix, `blocksparse_v2` at 50% MLP sparsity runs at 0.64–0.74× cuBLAS
-time on A100 and 0.77–0.92× on H100 at block 128), training-step timing on H100,
-CUDA-graph decode throughput at 1.7B and 8B, and a pruning study that found
+Everything is implemented and passes its spec on CPU and on GPU (A100 and H100;
+see the plan's
+[§12.6 status](docs/REBUILD_PLAN.md#126-status-after-the-first-gpu-night-2026-11-04)
+after the first GPU night and
+[§12.7](docs/REBUILD_PLAN.md#127-status-after-the-kernel-night-2026-11-05) after the
+kernel night). Results so far: the kernel sweeps and roofline joins for both GPUs; a
+product-by-product budget of the MLP under a steady-state paired timer (at 50% MLP
+sparsity the nine matrix products of a Qwen3-1.7B MLP take 0.67–0.71× the cuBLAS
+time on A100 and 0.75–0.99× on H100; at 80%, 0.31–0.32× and 0.40–0.47×);
+training-step timing on both GPUs (9–11% faster than dense at 50% and 21–22% at 80%
+on A100, 1–7% and 13–15% on H100); CUDA-graph decode throughput at 1.7B and 8B (8B on
+H100: +17% tokens/s at 50% and +34% at 80% at batch 1); and a pruning study that found
 one-shot block pruning of Qwen3-1.7B collapses at 50% and is brought back by a
 sequential block-row refit plus a short heal; all CSVs are under `results/`. The block-sparse kernel
 (`kernels/blocksparse_v2.py`) and the four layer implementations have a pure-torch
