@@ -95,3 +95,44 @@ def test_dsd_and_sdd_forward(bs):
     c_vals = matmul(lay_c, bs, "sdd", device)(a2.view(1, 1, M, K), b2.view(1, 1, K, Np))
     c_ref = _compress((a2.float() @ b2.float()) * _mask(lay_c, bs, device, torch.float32), lay_c.to(device), bs)
     torch.testing.assert_close(c_vals.float(), c_ref, **TOL)
+
+
+@pytest.mark.parametrize("unmasked", [False, True])
+@pytest.mark.parametrize("trans_dot", [0, 1])
+@pytest.mark.parametrize("M", [512, 600])
+def test_transposed_product_and_unmasked_loads(M, trans_dot, unmasked):
+    """The two forward-kernel variants the autotuner only reaches on model-sized shapes:
+    the transposed product on a tall tile, and loads without masks. M = 512 is a whole
+    number of row tiles (masks dropped when `unmasked`), M = 600 is ragged (masks kept
+    either way). Launched as explicit configs, forward and both gradients."""
+    from spartan.kernels import blocksparse_v2 as v2
+
+    bs, dtype, device = 64, torch.bfloat16, "cuda"
+    K, N = 8 * bs, 6 * bs
+    w = torch.randn((N, K), device=device, dtype=dtype)
+    layout = _layout(N // bs, K // bs, 0.5, seed=11)
+    layout_t = layout.t().contiguous()
+    w_masked_t = (w * _mask(layout, bs, device, dtype)).t().contiguous()
+    w_vals = _compress(w_masked_t, layout_t.to(device), bs).requires_grad_(True)
+    x = torch.randn((M, K), device=device, dtype=dtype, requires_grad=True)
+
+    saved = dict(v2.CONFIG_OVERRIDE)
+    v2.CONFIG_OVERRIDE["dense_times_bsr"] = dict(
+        TILE_M=256, TILE_N=64, TILE_K=64, GROUP_M=8, SPLIT_K=1, TRANS_DOT=trans_dot,
+        UNMASKED=unmasked, num_warps=8, num_stages=3,
+    )
+    v2.CONFIG_OVERRIDE["bsr_from_dense"] = dict(
+        TILE_M=64, TILE_I=64, TILE_J=128, UNMASKED=unmasked, num_warps=4, num_stages=3,
+    )
+    try:
+        mm = v2.matmul(layout_t.unsqueeze(0), bs, "dds", device)
+        out = mm(x.view(1, 1, M, K), w_vals).view(M, N)
+        dout = torch.randn_like(out)
+        out.backward(dout)
+    finally:
+        v2.CONFIG_OVERRIDE.update(saved)
+
+    torch.testing.assert_close(out.float(), x.detach().float() @ w_masked_t.float(), **TOL)
+    torch.testing.assert_close(x.grad.float(), dout.float() @ w_masked_t.t().float(), **TOL)
+    dw_t_ref = (x.detach().float().t() @ dout.float()) * _mask(layout, bs, device, torch.float32).t()
+    torch.testing.assert_close(w_vals.grad.float(), _compress(dw_t_ref, layout_t.to(device), bs), **TOL)
