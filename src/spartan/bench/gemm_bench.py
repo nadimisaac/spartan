@@ -42,6 +42,8 @@ from pathlib import Path
 import torch
 import yaml
 
+from spartan.bench.timing import warm_up
+
 DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
 
 
@@ -232,6 +234,8 @@ def run(config_path: str, op_names: list[str], out_path: str) -> None:
                     continue
                 try:
                     fn = OPS[name](case)
+                    fn()  # compile / autotune first, then warm: see bench/timing.py
+                    warm_up(fn)
                     ms = triton.testing.do_bench(fn)
                     row = {**asdict(case), "op": name, "gpu": device_name, "ms": ms,
                            "tflops": useful_tflops(case, ms), "eff_gbps": effective_gbps(case, ms),
