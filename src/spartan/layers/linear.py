@@ -32,9 +32,10 @@ Lifecycle of the sparse layers (the checkpoint bug, plan §4)
   parameter shapes line up; that is the one structural change load may make, and
   it is driven by the checkpoint's own metadata.
 
-Kernel selection for io_aware: `kernel="v2"` (ours, default) or `"tillet"` (the
-vendored oracle). `backend="torch"` runs the v2 pure-torch emulation (CPU tests
-only). Triton-backed kernels are imported lazily inside methods, never at module
+Kernel selection for io_aware: `kernel="v2"` (ours, default), `"tillet"` (the
+vendored oracle) or `"cuda"` (the CUDA extension on v2's storage, with v2's Triton
+kernels for the products it does not cover yet). `backend="torch"` runs the v2
+pure-torch emulation (CPU tests only). Triton-backed kernels are imported lazily inside methods, never at module
 top: this module imports on CPU-only machines.
 """
 
@@ -48,7 +49,7 @@ from torch import nn
 from spartan.layers.masks import _block_grid, generate_block_layout, layout_to_mask
 
 LINEAR_IMPLS = ("dense", "triton_dense", "masked", "io_aware")
-SPARSE_KERNELS = ("v2", "tillet")
+SPARSE_KERNELS = ("v2", "tillet", "cuda")
 DEFAULT_SPARSE_KERNEL = os.environ.get("SPARTAN_SPARSE_KERNEL", "v2")
 
 
@@ -301,6 +302,10 @@ class BlockSparseLinear(_SparseLinearBase):
             from spartan.kernels.blocksparse_tillet import matmul  # lazy: triton required
 
             self._mm = matmul(layout_t.to(device), self.block_size, "dds", device)
+        elif self.kernel == "cuda":
+            from spartan.kernels.blocksparse_cuda import matmul
+
+            self._mm = matmul(layout_t, self.block_size, "dds", device, backend=self.backend)
         else:
             from spartan.kernels.blocksparse_v2 import matmul
 

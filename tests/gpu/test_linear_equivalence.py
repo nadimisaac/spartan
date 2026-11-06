@@ -1,7 +1,7 @@
 """Executable spec for the four linear implementations (design principle #4:
 all four must agree numerically given the same weights and mask). The same checks
 run on CPU through the torch backends in tests/test_layers_cpu.py; here the Triton
-kernels are in the loop. Parametrized over both block-sparse kernels.
+kernels are in the loop. Parametrized over the three block-sparse kernels.
 """
 
 import pytest
@@ -43,7 +43,7 @@ def test_triton_dense_matches_dense():
     )
 
 
-@pytest.mark.parametrize("kernel", ["v2", "tillet"])
+@pytest.mark.parametrize("kernel", ["v2", "tillet", "cuda"])
 def test_masked_and_io_aware_match_masked_reference(kernel):
     dense, others = _build_all(kernel)
     x = torch.randn((M, K), device="cuda", dtype=torch.float16)
@@ -57,7 +57,7 @@ def test_masked_and_io_aware_match_masked_reference(kernel):
     torch.testing.assert_close(io(x).float(), ref, rtol=2e-2, atol=2e-2)  # post-sparsify
 
 
-@pytest.mark.parametrize("kernel", ["v2", "tillet"])
+@pytest.mark.parametrize("kernel", ["v2", "tillet", "cuda"])
 def test_input_grads_agree(kernel):
     dense, others = _build_all(kernel)
     mask = _mask_like(others["masked"])
@@ -74,7 +74,7 @@ def test_input_grads_agree(kernel):
         torch.testing.assert_close(x.grad.float(), x_ref.grad.float(), rtol=2e-2, atol=2e-2)
 
 
-@pytest.mark.parametrize("kernel", ["v2", "tillet"])
+@pytest.mark.parametrize("kernel", ["v2", "tillet", "cuda"])
 def test_io_aware_checkpoint_round_trip(kernel):
     from spartan.layers.linear import build_linear
 
