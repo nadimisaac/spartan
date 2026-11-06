@@ -118,6 +118,40 @@ def distillation_loss(student_logits: torch.Tensor, teacher_logits: torch.Tensor
     return F.kl_div(s, t, reduction="batchmean") * temp * temp
 
 
+def distill_backward(model, teacher, batch: torch.Tensor, temp: float = 1.0,
+                     ce_weight: float = 0.0) -> torch.Tensor:
+    """Backpropagate the distillation loss of one batch; returns its (detached) value.
+
+    The gradient is the one `distillation_loss(model(batch).logits, teacher(batch).logits)`
+    gives (plus `ce_weight` times the next-token loss), but the vocabulary-sized
+    tensors exist for one sequence at a time. The decoder runs once with its graph
+    kept; the output head and the loss then run sequence by sequence on a detached
+    copy of the final hidden states, each backward adding to that copy's gradient,
+    and one last backward pushes the summed gradient through the decoder. At 4 x 2048
+    tokens and a 152k vocabulary this is 1.2 GB per logit tensor instead of 5 GB, and
+    about 35 GB less at the peak.
+    """
+    with torch.no_grad():
+        teacher_hidden = teacher.model(input_ids=batch).last_hidden_state
+    hidden = model.model(input_ids=batch).last_hidden_state
+    leaf = hidden.detach().requires_grad_(True)
+    n = batch.shape[0]
+    total = torch.zeros((), device=batch.device)
+    for b in range(n):
+        with torch.no_grad():
+            teacher_logits = teacher.lm_head(teacher_hidden[b])
+        logits = model.lm_head(leaf[b])
+        loss = distillation_loss(logits, teacher_logits, temp)
+        if ce_weight:
+            loss = loss + ce_weight * F.cross_entropy(logits[:-1].float(), batch[b, 1:])
+        loss = loss / n
+        loss.backward()
+        total += loss.detach().float()
+        del teacher_logits, logits, loss
+    hidden.backward(leaf.grad)
+    return total
+
+
 def layouts_from_pruned_weights(model, block_size: int, layers: set[int]) -> dict[str, torch.Tensor]:
     """Block layout (row_blocks, col_blocks) bool per MLP weight of the pruned layers.
 
@@ -238,15 +272,9 @@ def heal(model, train_chunks: torch.Tensor, layouts_by_param: dict[str, torch.Te
             with autocast():
                 if teacher is None:
                     loss = model(input_ids=batch, labels=batch).loss
+                    loss.backward()
                 else:
-                    with torch.no_grad():
-                        teacher_logits = teacher(input_ids=batch).logits
-                    out = model(input_ids=batch, labels=batch if ce_weight else None)
-                    loss = distillation_loss(out.logits, teacher_logits, kd_temp)
-                    if ce_weight:
-                        loss = loss + ce_weight * out.loss
-                    del teacher_logits, out
-            loss.backward()
+                    loss = distill_backward(model, teacher, batch, kd_temp, ce_weight)
             torch.nn.utils.clip_grad_norm_(trainable, 1.0)
             opt.step()
             opt.zero_grad(set_to_none=True)

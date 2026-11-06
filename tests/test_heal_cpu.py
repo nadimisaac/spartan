@@ -155,3 +155,31 @@ def test_gradual_pruning_reaches_the_target_and_never_restores_a_dropped_block()
     assert torch.equal(gate_history[-1], gate)
     # layer 0 was not in the gradual set and stays dense
     assert decoder_layers(model)[0].mlp.gate_proj.weight.ne(0).all()
+
+
+@pytest.mark.parametrize("ce_weight", [0.0, 0.5])
+def test_distill_backward_gives_the_gradient_of_the_whole_batch_loss(ce_weight):
+    import copy
+
+    import torch.nn.functional as F
+
+    teacher = _tiny_qwen3()
+    student = copy.deepcopy(teacher)
+    with torch.no_grad():
+        for p in student.parameters():
+            p.add_(0.05 * torch.randn(p.shape, generator=torch.Generator().manual_seed(3)))
+    x = _tokens(n=3)
+
+    logits = student(input_ids=x).logits
+    ref = heal_mod.distillation_loss(logits, teacher(input_ids=x).logits)
+    if ce_weight:  # mean over the batch's predicted tokens, as the model's own loss is
+        ref = ref + ce_weight * F.cross_entropy(logits[:, :-1].reshape(-1, 256), x[:, 1:].reshape(-1))
+    ref.backward()
+    want = {n: p.grad.clone() for n, p in student.named_parameters() if p.grad is not None and ".layers." in n}
+    student.zero_grad()
+
+    got = heal_mod.distill_backward(student, teacher, x, 1.0, ce_weight)
+    assert got.item() == pytest.approx(ref.item(), rel=1e-5)
+    for n, p in student.named_parameters():
+        if n in want:
+            torch.testing.assert_close(p.grad, want[n], rtol=1e-4, atol=1e-7)
