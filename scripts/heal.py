@@ -43,6 +43,10 @@ recipe; each of these changes one thing about it:
   steps, with the layout re-chosen from current weights and activations every
   `--gradual-every` steps. A dropped block never comes back.
 - `--eval-every N` scores a few test windows during the run, for a curve.
+- `--depth-span S` and `--down-shift D` make the sparsity non-uniform at the same
+  parameter budget (`patch.sparsity_profile`): with S the sparsity rises linearly
+  with depth from `--sparsity` - S/2 to + S/2; with D the down projection is pruned
+  at `--sparsity` - D and gate/up at + D/2. Both apply to one-shot and gradual runs.
 
 Calibration vs. training windows: `calibration_batches` draws `nsamples` windows
 from a seeded permutation of the train split; the heal samples its batches from the
@@ -79,6 +83,7 @@ from spartan.models.patch import (
     load_qwen3,
     mlp_layouts,
     prune_hf_mlps_sequential,
+    sparsity_profile,
 )
 from spartan.training.timing import MLPTimer
 
@@ -89,24 +94,30 @@ FIELDS = ["model", "criterion", "block_size", "sparsity", "skip_layers", "protoc
           # windows of the training source when that is not WikiText-2
           "train_data", "loss", "teacher", "ppl_teacher", "kd_temp", "ce_weight", "train_scope",
           "gradual_until", "other_lr_scale", "kept_fraction", "ppl_heldout_dense", "ppl_heldout_healed",
-          "ppl_heldout_teacher", "curve"]
+          "ppl_heldout_teacher", "curve", "depth_span", "down_shift"]
 
 
 @dataclass
 class GradualPruning:
     """Block sparsity raised during the fine-tune on the cubic schedule of Zhu and Gupta
-    (2017): s(t) = sparsity * (1 - (1 - t / end_step)^3), updated every `every` steps."""
+    (2017): s(t) = s_final * (1 - (1 - t / end_step)^3), updated every `every` steps.
+    `profile` holds each layer's final (gate/up, down) sparsity (patch.sparsity_profile),
+    so a non-uniform target rises on the same schedule everywhere."""
 
-    sparsity: float
+    profile: dict
     end_step: int
     every: int
     calib: list
     criterion: str
     layers: set
 
-    def sparsity_at(self, step: int) -> float:
+    def fraction_at(self, step: int) -> float:
         frac = min(step / self.end_step, 1.0)
-        return self.sparsity * (1.0 - (1.0 - frac) ** 3)
+        return 1.0 - (1.0 - frac) ** 3
+
+    def sparsity_at(self, step: int) -> dict:
+        f = self.fraction_at(step)
+        return {i: (f * gu, f * dn) for i, (gu, dn) in self.profile.items()}
 
 
 def distillation_loss(student_logits: torch.Tensor, teacher_logits: torch.Tensor,
@@ -238,17 +249,19 @@ def heal(model, train_chunks: torch.Tensor, layouts_by_param: dict[str, torch.Te
         for name, d in dropped.items():
             params[name].masked_fill_(d, 0.0)
 
-    def raise_sparsity(sparsity: float) -> None:
-        """Re-choose every gradual layer's layout at `sparsity` from current weights and
-        activations; blocks already dropped are zero, so they score last and stay out."""
+    def raise_sparsity(sparsity: dict) -> None:
+        """Re-choose every gradual layer's layout at `sparsity[i]` (gate/up, down) from
+        current weights and activations; blocks already dropped are zero, so they score
+        last and stay out."""
         with autocast():
             stats = collect_calibration_stats(model, gradual.calib, layers=gradual.layers)
         with torch.no_grad():
             layers = decoder_layers(model)
             for i in sorted(gradual.layers):
                 ws = [getattr(layers[i].mlp, n).weight for n in PROJECTIONS]
-                layouts = mlp_layouts(*ws, gradual.criterion, block_size, sparsity, shared=True,
-                                      layer_stats=stats.act_norms.get(i),
+                s_gu, s_down = sparsity[i]
+                layouts = mlp_layouts(*ws, gradual.criterion, block_size, s_gu, shared=True,
+                                      down_sparsity=s_down, layer_stats=stats.act_norms.get(i),
                                       generator=_layer_generator(seed, i))
                 for n, layout in zip(PROJECTIONS, layouts):
                     name = f"model.layers.{i}.mlp.{n}.weight"
@@ -342,6 +355,10 @@ def main() -> None:
     p.add_argument("--gradual-until", type=float, default=0.0,
                    help="fraction of the steps over which sparsity rises from 0 (0: one-shot prune and refit)")
     p.add_argument("--gradual-every", type=int, default=25)
+    p.add_argument("--depth-span", type=float, default=0.0,
+                   help="sparsity rises linearly with depth by this much across the pruned layers")
+    p.add_argument("--down-shift", type=float, default=0.0,
+                   help="down_proj pruned at sparsity - D, gate/up at sparsity + D/2 (same budget)")
     p.add_argument("--eval-every", type=int, default=0, help="score 8 test windows every N steps")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", default="results/heal_h100.csv")
@@ -400,6 +417,12 @@ def main() -> None:
 
     n_layers = len(decoder_layers(model))
     pruned_layers = set(range(args.skip_layers, n_layers))
+    profile = sparsity_profile(args.sparsity, pruned_layers, depth_span=args.depth_span,
+                               down_shift=args.down_shift)
+    if args.depth_span or args.down_shift:
+        lo, hi = profile[min(pruned_layers)], profile[max(pruned_layers)]
+        print(f"sparsity profile: layer {min(pruned_layers)} gate/up {lo[0]:.3f} down {lo[1]:.3f}, "
+              f"layer {max(pruned_layers)} gate/up {hi[0]:.3f} down {hi[1]:.3f}", flush=True)
     gradual = None
     if args.sparsity == 0:
         # Dense control: no pruning, the same fine-tune on the same windows. It is what a
@@ -412,14 +435,14 @@ def main() -> None:
                   round(args.steps * args.gradual_until / args.gradual_every) * args.gradual_every)
         if end >= args.steps:
             raise SystemExit("--gradual-until leaves no steps at the final sparsity")
-        gradual = GradualPruning(args.sparsity, end, args.gradual_every, batches, args.criterion,
+        gradual = GradualPruning(profile, end, args.gradual_every, batches, args.criterion,
                                  pruned_layers)
         layouts, ppl_pruned, protocol = {}, float("nan"), "gradual"
         print(f"gradual pruning: cubic schedule to {args.sparsity} at step {end}, "
               f"layout re-chosen every {args.gradual_every} steps", flush=True)
     else:
         t0 = time.time()
-        info = prune_hf_mlps_sequential(model, batches, args.criterion, args.block_size, args.sparsity,
+        info = prune_hf_mlps_sequential(model, batches, args.criterion, args.block_size, profile,
                                         shared=True, seed=args.seed, layers=pruned_layers)
         layouts = layouts_from_pruned_weights(model, args.block_size, pruned_layers)
         print(f"pruned: kept fraction {info['kept_fraction']:.3f} over {len(pruned_layers)} layers, "
@@ -463,7 +486,8 @@ def main() -> None:
                kept_fraction=round(kept_fraction, 4),
                ppl_heldout_dense=ppl_heldout_dense, ppl_heldout_healed=ppl_heldout_healed,
                ppl_heldout_teacher=ppl_heldout_teacher,
-               curve=" ".join(f"{a}:{b}" for a, b in curve))
+               curve=" ".join(f"{a}:{b}" for a, b in curve),
+               depth_span=args.depth_span, down_shift=args.down_shift)
     out.parent.mkdir(parents=True, exist_ok=True)
     new_file = not out.exists()
     with out.open("a", newline="") as f:

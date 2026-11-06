@@ -136,11 +136,13 @@ def test_other_lr_scale_zero_freezes_the_non_mlp_weights_in_effect():
 def test_gradual_pruning_reaches_the_target_and_never_restores_a_dropped_block():
     model = _tiny_qwen3()
     calib = [_tokens(), _tokens(n=2)]
-    gradual = heal_mod.GradualPruning(sparsity=0.5, end_step=6, every=2, calib=calib,
+    gradual = heal_mod.GradualPruning(profile={1: (0.5, 0.5)}, end_step=6, every=2, calib=calib,
                                       criterion="wanda", layers={1})
-    assert gradual.sparsity_at(0) == 0.0 and gradual.sparsity_at(6) == pytest.approx(0.5)
-    assert 0.0 < gradual.sparsity_at(2) < gradual.sparsity_at(4) < 0.5
-    assert gradual.sparsity_at(4) > 0.5 * 4 / 6  # cubic: most of the pruning happens early
+    at = lambda step: gradual.sparsity_at(step)[1][0]
+    assert at(0) == 0.0 and at(6) == pytest.approx(0.5)
+    assert 0.0 < at(2) < at(4) < 0.5
+    assert at(4) > 0.5 * 4 / 6  # cubic: most of the pruning happens early
+    assert gradual.sparsity_at(3)[1][1] == at(3)  # down follows the same schedule
 
     seen = []
     orig = heal_mod.layout_to_mask

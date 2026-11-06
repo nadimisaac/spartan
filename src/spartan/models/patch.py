@@ -199,13 +199,48 @@ def block_scores(weight, criterion, block_size, *, act_norms=None, grad=None, ge
     raise ValueError(f"criterion must be one of {CRITERIA}, got {criterion!r}")
 
 
+def sparsity_profile(sparsity: float, layers, *, depth_span: float = 0.0,
+                     down_shift: float = 0.0) -> dict[int, tuple[float, float]]:
+    """Per-layer (gate/up sparsity, down sparsity) with the same parameter budget as a
+    uniform `sparsity` over `layers`.
+
+    depth_span: the sparsity rises linearly with depth, from sparsity - span/2 at the
+    first pruned layer to sparsity + span/2 at the last (the mean stays `sparsity`
+    because every pruned layer has the same shape). down_shift: the down projection
+    is pruned at sparsity - shift and gate/up at sparsity + shift/2, which keeps the
+    count because gate and up together hold twice down's parameters. Negative values
+    flip either direction. Every entry is checked to lie in [0, 1].
+    """
+    order = sorted(layers)
+    profile = {}
+    for k, i in enumerate(order):
+        pos = (k / (len(order) - 1) - 0.5) if len(order) > 1 else 0.0
+        s = sparsity + depth_span * pos
+        gu, dn = s + down_shift / 2, s - down_shift
+        if not (0.0 <= gu <= 1.0 and 0.0 <= dn <= 1.0):
+            raise ValueError(f"layer {i}: gate/up sparsity {gu:.3f}, down {dn:.3f} out of [0, 1]")
+        profile[i] = (gu, dn)
+    return profile
+
+
+def _layer_sparsity(sparsity, i: int) -> tuple[float, float]:
+    """(gate/up, down) sparsity of layer i from a float or a sparsity_profile dict."""
+    if isinstance(sparsity, dict):
+        return sparsity[i]
+    return float(sparsity), float(sparsity)
+
+
 def mlp_layouts(gate_w, up_w, down_w, criterion, block_size, sparsity, *, shared=True,
-                layer_stats=None, layer_grads=None, generator=None, selection="matrix"):
+                layer_stats=None, layer_grads=None, generator=None, selection="matrix",
+                down_sparsity=None):
     """Layouts (gate, up, down) for one MLP from its three weights and a criterion.
 
     shared=True derives one gate/up layout from the two projections' combined
-    scores (masks.shared_gate_up_layout); down always gets its own top-k layout.
+    scores (masks.shared_gate_up_layout); down always gets its own top-k layout,
+    at `down_sparsity` when given (sparsity_profile) and at `sparsity` otherwise.
     """
+    if down_sparsity is None:
+        down_sparsity = sparsity
     norms_in = layer_stats["mlp_in"] if layer_stats else None
     norms_down = layer_stats["down_in"] if layer_stats else None
     g = layer_grads or {}
@@ -221,7 +256,7 @@ def mlp_layouts(gate_w, up_w, down_w, criterion, block_size, sparsity, *, shared
     else:
         gate_l = layout_from_scores(sg.cpu(), sparsity, selection)
         up_l = layout_from_scores(su.cpu(), sparsity, selection)
-    return gate_l, up_l, layout_from_scores(sd.cpu(), sparsity, selection)
+    return gate_l, up_l, layout_from_scores(sd.cpu(), down_sparsity, selection)
 
 
 def _layer_generator(seed: int, layer_idx: int) -> torch.Generator:
@@ -337,7 +372,8 @@ def prune_hf_mlps_sequential(model, batches, criterion, block_size, sparsity, *,
     refitted on them, then the batches run again so down_proj is refitted against
     the pruned gate/up's output. Layouts are chosen from the same propagated
     statistics. `batches` must be re-iterable (a list). Two calibration passes per
-    layer: 56 forwards of the calibration set for Qwen3-1.7B.
+    layer: 56 forwards of the calibration set for Qwen3-1.7B. `sparsity` is one
+    float for every weight or a sparsity_profile dict, layer -> (gate/up, down).
     """
     kept = total = 0
     for i, layer in enumerate(decoder_layers(model)):
@@ -347,9 +383,10 @@ def prune_hf_mlps_sequential(model, batches, criterion, block_size, sparsity, *,
         ws = [getattr(mlp, n).weight for n in PROJECTIONS]
         stats = collect_calibration_stats(model, batches, need_grads=need_grads,
                                           need_grams=True, layers={i})
+        s_gu, s_down = _layer_sparsity(sparsity, i)
         with torch.no_grad():
             layouts = mlp_layouts(
-                *ws, criterion, block_size, sparsity, shared=shared,
+                *ws, criterion, block_size, s_gu, shared=shared, down_sparsity=s_down,
                 layer_stats=stats.act_norms.get(i), layer_grads=stats.grads.get(i),
                 generator=_layer_generator(seed, i), selection=selection,
             )

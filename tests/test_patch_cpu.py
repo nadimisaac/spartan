@@ -163,3 +163,32 @@ def test_sequential_prune_keeps_fraction_zeroes_dropped_blocks_and_runs():
     with torch.no_grad():
         out = model(input_ids=_tokens(), labels=_tokens())
     assert torch.isfinite(out.loss)
+
+
+def test_sparsity_profile_keeps_the_budget_and_rejects_impossible_values():
+    from spartan.models.patch import sparsity_profile
+
+    layers = range(3, 11)
+    prof = sparsity_profile(0.5, layers, depth_span=0.4, down_shift=0.2)
+    assert prof[3] == pytest.approx((0.3 + 0.1, 0.3 - 0.2))
+    assert prof[10] == pytest.approx((0.7 + 0.1, 0.7 - 0.2))
+    # kept parameters: gate and up count twice, down once, same total as uniform 0.5
+    kept = sum(2 * (1 - gu) + (1 - dn) for gu, dn in prof.values())
+    assert kept == pytest.approx(3 * len(layers) * 0.5)
+    assert sparsity_profile(0.5, [7]) == {7: (0.5, 0.5)}
+    with pytest.raises(ValueError):
+        sparsity_profile(0.9, layers, depth_span=0.4)
+
+
+def test_sequential_prune_honours_a_per_layer_profile():
+    from spartan.models.patch import prune_hf_mlps_sequential, sparsity_profile
+
+    model = _tiny_qwen3()
+    prof = sparsity_profile(0.5, [0, 1], depth_span=0.5, down_shift=0.25)
+    info = prune_hf_mlps_sequential(model, [_tokens()], "magnitude", BS, prof, shared=True, seed=0)
+    assert info["kept_fraction"] == pytest.approx(0.5, abs=0.03)
+    for i, layer in enumerate(decoder_layers(model)):
+        for name, s in (("gate_proj", prof[i][0]), ("up_proj", prof[i][0]), ("down_proj", prof[i][1])):
+            w = getattr(layer.mlp, name).weight
+            blocks = w.view(w.shape[0] // BS, BS, w.shape[1] // BS, BS).abs().sum((1, 3))
+            assert (blocks == 0).float().mean() == pytest.approx(s, abs=1.5 / blocks.numel()), (i, name)
