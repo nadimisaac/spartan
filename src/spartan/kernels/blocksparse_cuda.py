@@ -48,10 +48,29 @@ _scratch: dict = {}
 _sm_count_cache: dict = {}
 
 
+def _find_cuda_home() -> None:
+    """Point torch's extension builder at a toolkit when nothing on PATH or CUDA_HOME does.
+
+    RunPod's pytorch images ship the toolkit at /usr/local/cuda-<ver> without the
+    /usr/local/cuda symlink torch looks for, so a bare `uv run` would fail to find nvcc.
+    """
+    import glob
+    import shutil
+
+    if os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or shutil.which("nvcc"):
+        return
+    if os.path.exists("/usr/local/cuda/bin/nvcc"):
+        return
+    candidates = sorted(glob.glob("/usr/local/cuda-*/bin/nvcc"))
+    if candidates:
+        os.environ["CUDA_HOME"] = str(Path(candidates[-1]).parent.parent)
+
+
 def _extension():
     """Build (once per process) and return the compiled extension module."""
     global _ext
     if _ext is None:
+        _find_cuda_home()
         from torch.utils.cpp_extension import load
 
         src = Path(__file__).resolve().parent / "cuda" / "blocksparse.cu"
