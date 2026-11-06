@@ -195,15 +195,22 @@ def main() -> None:
     print(f"ppl dense {ppl_dense:.2f} ({time.time() - t0:.0f}s)", flush=True)
 
     n_layers = len(decoder_layers(model))
-    pruned_layers = set(range(args.skip_layers, n_layers))
-    t0 = time.time()
-    info = prune_hf_mlps_sequential(model, batches, args.criterion, args.block_size, args.sparsity,
-                                    shared=True, seed=args.seed, layers=pruned_layers)
-    layouts = layouts_from_pruned_weights(model, args.block_size, pruned_layers)
-    print(f"pruned: kept fraction {info['kept_fraction']:.3f} over {len(pruned_layers)} layers, "
-          f"{len(layouts)} masked weights ({time.time() - t0:.0f}s)", flush=True)
-    ppl_pruned = perplexity(model, eval_chunks, args.batch_size, args.max_windows)
-    print(f"ppl pruned {ppl_pruned:.2f}", flush=True)
+    if args.sparsity == 0:
+        # Dense control: no pruning, the same fine-tune on the same windows. It is what a
+        # pruned model's healed perplexity has to be compared with, because a few hundred
+        # in-domain steps lower the dense model's WikiText-2 perplexity too.
+        layouts, ppl_pruned = {}, ppl_dense
+        print("sparsity 0: dense control, nothing pruned", flush=True)
+    else:
+        pruned_layers = set(range(args.skip_layers, n_layers))
+        t0 = time.time()
+        info = prune_hf_mlps_sequential(model, batches, args.criterion, args.block_size, args.sparsity,
+                                        shared=True, seed=args.seed, layers=pruned_layers)
+        layouts = layouts_from_pruned_weights(model, args.block_size, pruned_layers)
+        print(f"pruned: kept fraction {info['kept_fraction']:.3f} over {len(pruned_layers)} layers, "
+              f"{len(layouts)} masked weights ({time.time() - t0:.0f}s)", flush=True)
+        ppl_pruned = perplexity(model, eval_chunks, args.batch_size, args.max_windows)
+        print(f"ppl pruned {ppl_pruned:.2f}", flush=True)
 
     if device == "cuda":
         torch.cuda.reset_peak_memory_stats()
@@ -218,7 +225,8 @@ def main() -> None:
     print(f"ppl healed {ppl_healed:.2f}", flush=True)
 
     row = dict(model=args.model, criterion=args.criterion, block_size=args.block_size,
-               sparsity=args.sparsity, skip_layers=args.skip_layers, protocol="sequential",
+               sparsity=args.sparsity, skip_layers=args.skip_layers,
+               protocol="sequential" if args.sparsity else "dense control",
                ppl_dense=ppl_dense, ppl_pruned=ppl_pruned, ppl_healed=ppl_healed,
                steps=args.steps, lr=args.lr, batch_size=args.batch_size, seq_len=args.seq_len,
                train_tokens=args.steps * args.batch_size * args.seq_len, n_windows=n_windows,

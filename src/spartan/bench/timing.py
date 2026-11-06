@@ -142,3 +142,34 @@ def time_paired(fn, ref, repeats: int = 20, warm_ms: float = WARM_MS, calls: int
     """(median ms of fn, median ms of ref): `calls` back-to-back calls of each in a
     captured graph, the two graphs replayed in alternation. See time_graph_paired."""
     return time_graph_paired([fn] * calls, [ref] * calls, repeats, warm_ms)
+
+
+def time_direct_paired(fns, ref_fns, repeats: int = 20, warm_ms: float = WARM_MS) -> tuple[float, float]:
+    """(ms per call of fns, ms per call of ref_fns) from direct Python calls, enqueued
+    back to back in alternation, each side rotating through its list.
+
+    For an op that cannot be captured in a CUDA graph, and for reading what a Python
+    caller pays per call. Whenever a launch takes longer than the kernel runs (decode
+    shapes, library calls that plan on the CPU first) the interval holds the launch
+    too, so this is an upper bound on the kernel and the graph helpers are the
+    kernel alone.
+    """
+    state = {"a": 0, "b": 0}
+
+    def call_a():
+        state["a"] += 1
+        return fns[state["a"] % len(fns)]()
+
+    def call_b():
+        state["b"] += 1
+        return ref_fns[state["b"] % len(ref_fns)]()
+
+    def both():
+        call_a()
+        call_b()
+
+    both()
+    torch.cuda.synchronize()
+    warm_up(both, warm_ms)
+    a, b = _queued([call_a, call_b], repeats)
+    return a, b
