@@ -10,6 +10,7 @@ count is identical across every condition being compared.
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import torch
 
@@ -38,6 +39,53 @@ def tokenize_to_chunks(text: str, tokenizer, seq_len: int) -> torch.Tensor:
     ids = tokenizer(text, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
     n = ids.numel() // seq_len
     return ids[: n * seq_len].view(n, seq_len)
+
+
+def stream_token_windows(tokenizer, seq_len: int, n_tokens: int, cache_dir: str | None = None,
+                         docs_per_batch: int = 512) -> torch.Tensor:
+    """About `n_tokens` tokens of the FineWeb-Edu sample as (n, seq_len) windows.
+
+    Documents are read in stream order, tokenized a batch at a time and joined with
+    the tokens of "\n\n", the separator the WikiText-2 path uses. The stream order is
+    fixed, so the same `n_tokens` always gives the same windows; with `cache_dir` the
+    token ids are kept on disk, keyed by vocabulary size and `n_tokens`, so every run
+    on a machine (and every model that shares the tokenizer) trains on identical text
+    without tokenizing it again.
+    """
+    cache = None
+    if cache_dir:
+        cache = Path(cache_dir) / f"fineweb_edu_vocab{len(tokenizer)}_{n_tokens}.pt"
+        if cache.exists():
+            ids = torch.load(cache)
+            return ids[: ids.numel() // seq_len * seq_len].view(-1, seq_len).long()
+    from datasets import load_dataset  # lazy: research extra
+
+    ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
+    sep = tokenizer("\n\n", add_special_tokens=False)["input_ids"]
+    pieces: list[torch.Tensor] = []
+    total = 0
+
+    def add(docs: list[str]) -> None:
+        nonlocal total
+        for doc_ids in tokenizer(docs, add_special_tokens=False)["input_ids"]:
+            pieces.append(torch.tensor(list(doc_ids) + list(sep), dtype=torch.int32))
+            total += pieces[-1].numel()
+
+    docs: list[str] = []
+    for row in ds:
+        docs.append(row["text"])
+        if len(docs) == docs_per_batch:
+            add(docs)
+            docs = []
+            if total >= n_tokens:
+                break
+    if docs and total < n_tokens:
+        add(docs)
+    ids = torch.cat(pieces)[:n_tokens]
+    if cache is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(ids, cache)
+    return ids[: ids.numel() // seq_len * seq_len].view(-1, seq_len).long()
 
 
 def calibration_batches(chunks: torch.Tensor, nsamples: int, batch_size: int, seed: int):

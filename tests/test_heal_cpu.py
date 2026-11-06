@@ -75,3 +75,83 @@ def test_lr_schedule_warms_up_then_decays_to_zero():
     assert lr(55, 100, 1.0, "cosine", 10) == pytest.approx(0.5)
     assert lr(100, 100, 1.0, "cosine", 10) == pytest.approx(0.0)
     assert lr(50, 100, 1.0, "constant", 10) == 1.0
+
+
+def test_distillation_loss_is_zero_for_identical_logits_and_positive_otherwise():
+    g = torch.Generator().manual_seed(0)
+    a = torch.randn(2, 5, 11, generator=g)
+    b = torch.randn(2, 5, 11, generator=g)
+    assert heal_mod.distillation_loss(a, a).item() == pytest.approx(0.0, abs=1e-6)
+    assert heal_mod.distillation_loss(a, b).item() > 0.01
+    # KL(teacher || student) averaged over the 10 token positions
+    ref = (b.softmax(-1) * (b.log_softmax(-1) - a.log_softmax(-1))).sum(-1).mean()
+    assert heal_mod.distillation_loss(a, b).item() == pytest.approx(ref.item(), rel=1e-5)
+
+
+def test_heal_with_a_teacher_pulls_the_student_toward_the_teachers_logits():
+    import copy
+
+    teacher = _tiny_qwen3()
+    student = copy.deepcopy(teacher)
+    batches = [_tokens(), _tokens(n=2)]
+    prune_hf_mlps_sequential(student, batches, "wanda", BS, 0.5, shared=True, seed=0, layers={1})
+    layouts = heal_mod.layouts_from_pruned_weights(student, BS, {1})
+    x = _tokens(n=6)
+
+    def gap():
+        with torch.no_grad():
+            return heal_mod.distillation_loss(student(input_ids=x).logits, teacher(input_ids=x).logits).item()
+
+    before = gap()
+    heal_mod.heal(student, x, layouts, steps=30, lr=3e-3, batch_size=6, block_size=BS, warmup=1,
+                  schedule="constant", teacher=teacher)
+    assert gap() < 0.7 * before
+    for name, layout in layouts.items():  # layout still exactly enforced
+        w = dict(student.named_parameters())[name]
+        assert not w[layout_to_mask(layout, BS) == 0].any()
+
+
+def test_train_scope_layers_also_trains_attention_but_not_embeddings():
+    model = _pruned_tiny_model()
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    heal_mod.heal(model, _tokens(n=6), {}, steps=2, lr=1e-3, batch_size=2, block_size=BS, warmup=1,
+                  train_scope="layers")
+    moved = {n for n, p in model.named_parameters() if not torch.equal(p, before[n])}
+    assert any(".self_attn." in n for n in moved) and any(".mlp." in n for n in moved)
+    assert all(".layers." in n for n in moved)  # embeddings and the final norm are frozen
+
+
+def test_gradual_pruning_reaches_the_target_and_never_restores_a_dropped_block():
+    model = _tiny_qwen3()
+    calib = [_tokens(), _tokens(n=2)]
+    gradual = heal_mod.GradualPruning(sparsity=0.5, end_step=6, every=2, calib=calib,
+                                      criterion="wanda", layers={1})
+    assert gradual.sparsity_at(0) == 0.0 and gradual.sparsity_at(6) == pytest.approx(0.5)
+    assert 0.0 < gradual.sparsity_at(2) < gradual.sparsity_at(4) < 0.5
+    assert gradual.sparsity_at(4) > 0.5 * 4 / 6  # cubic: most of the pruning happens early
+
+    seen = []
+    orig = heal_mod.layout_to_mask
+
+    def spy(layout, block_size):
+        seen.append(layout.clone())
+        return orig(layout, block_size)
+
+    heal_mod.layout_to_mask = spy
+    try:
+        heal_mod.heal(model, _tokens(n=6), {}, steps=8, lr=1e-3, batch_size=2, block_size=BS,
+                      warmup=1, gradual=gradual)
+    finally:
+        heal_mod.layout_to_mask = orig
+
+    layouts = heal_mod.layouts_from_pruned_weights(model, BS, {1})
+    gate = layouts["model.layers.1.mlp.gate_proj.weight"]
+    assert gate.sum() == pytest.approx(gate.numel() / 2, abs=1)
+    assert torch.equal(gate, layouts["model.layers.1.mlp.up_proj.weight"])
+    gate_history = seen[0::3]  # (gate, up, down) per update, three updates at steps 2, 4, 6
+    assert len(gate_history) == 3
+    for earlier, later in zip(gate_history, gate_history[1:]):
+        assert not (later & ~earlier).any()  # a dropped block is never chosen again
+    assert torch.equal(gate_history[-1], gate)
+    # layer 0 was not in the gradual set and stays dense
+    assert decoder_layers(model)[0].mlp.gate_proj.weight.ne(0).all()
