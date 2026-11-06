@@ -19,7 +19,7 @@ dependencies = [
 [project.optional-dependencies]
 # GPU boxes only (triton has no macOS wheels). torch's CUDA builds bundle a
 # compatible triton on Linux; this extra pins a floor for standalone installs.
-gpu = ["triton>=3.2"]
+gpu = ["triton>=3.2", "ninja>=1.11"]
 # Phases 4-5 (model integration + training harness). Not needed for kernel work.
 research = [
     "transformers>=4.51",

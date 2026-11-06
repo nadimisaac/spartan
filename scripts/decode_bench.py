@@ -383,7 +383,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", default="Qwen/Qwen3-1.7B")
     p.add_argument("--impl", default="dense", choices=["dense", "triton_dense", "masked", "io_aware"])
-    p.add_argument("--kernel", default="v2", choices=["v2", "tillet"])
+    p.add_argument("--kernel", default="v2", choices=["v2", "tillet", "cuda"])
     p.add_argument("--block-size", type=int, default=64)
     p.add_argument("--sparsity", type=float, default=0.5)
     p.add_argument("--independent-gate-up", action="store_true")
