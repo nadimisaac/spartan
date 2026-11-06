@@ -26,6 +26,13 @@ it. The autotuner keys on shape but not sparsity, so in a multi-sparsity run the
 
 Grids are "KEY=v1,v2;KEY=v1" strings over the kernel's constexprs plus num_warps and
 num_stages; unspecified keys take the regime's default list below.
+
+`--impl cuda` probes the CUDA kernels (kernels/blocksparse_cuda.py) instead: in the
+decode regime the grid is `--cuda-grid "TILE_K=32,64;STAGES=3,4;SPLIT_K=1,2,4,8,16"` over
+the decode kernel's configs (mode "cuda"), with the wrapper's own heuristic timed first
+and last as mode "heuristic"; v2's autotuned pick is timed in the same group (mode
+"v2") so the two kernels sit side by side on one cell. In the train regime the CUDA
+wrapper's path (its own kernel where it has one, v2's otherwise) is timed as one row.
 """
 
 from __future__ import annotations
@@ -54,6 +61,7 @@ DXS_DEFAULT = {
 }
 SDD_DEFAULT = {"TILE_M": [32, 64, 128], "TILE_I": [32, 64, 128], "TILE_J": [64, 128, 256],
                "num_warps": [4, 8], "num_stages": [3, 4]}
+CUDA_DECODE_DEFAULT = {"TILE_K": [32, 64, 128], "STAGES": [3, 4], "SPLIT_K": [1, 2, 4, 8, 16]}
 
 
 def parse_grid(text: str | None, default: dict) -> dict:
@@ -96,9 +104,15 @@ def cfg_str(cfg: dict) -> str:
     return ",".join(f"{k}={v}" for k, v in cfg.items())
 
 
+def cuda_decode_ok(cfg: dict, block: int) -> bool:
+    return cfg["TILE_K"] <= block
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--regime", choices=["train", "decode"], required=True)
+    p.add_argument("--impl", choices=["v2", "cuda"], default="v2")
+    p.add_argument("--cuda-grid", default=None, help="decode regime, --impl cuda: grid over TILE_K, STAGES, SPLIT_K")
     p.add_argument("--hidden", type=int, default=2048)
     p.add_argument("--inter", type=int, default=6144)
     p.add_argument("--m", type=int, nargs="+", default=None)
@@ -132,6 +146,10 @@ def main() -> None:
     torch.manual_seed(args.seed)
     dxs_grid = parse_grid(args.dxs_grid, DXS_DEFAULT[args.regime])
     sdd_grid = parse_grid(args.sdd_grid, SDD_DEFAULT)
+    cuda_grid = parse_grid(args.cuda_grid, CUDA_DECODE_DEFAULT)
+    bc = None
+    if args.impl == "cuda":
+        from spartan.kernels import blocksparse_cuda as bc
     dims = {"gate_up": (args.hidden, args.inter), "down": (args.inter, args.hidden)}
 
     path = Path(args.out)
@@ -151,7 +169,8 @@ def main() -> None:
         ok = sorted((r for r in group if not r["error"]), key=lambda r: r["x_cublas"])
         errs = sum(1 for r in group if r["error"])
         print(f"\n{title}  ({len(ok)} timed, {errs} failed)", flush=True)
-        shown = [x for x in ok if x["mode"] == "autotuned"] + [x for x in ok if x["mode"] != "autotuned"][: args.top]
+        pinned = ("autotuned", "heuristic", "v2")
+        shown = [x for x in ok if x["mode"] in pinned] + [x for x in ok if x["mode"] not in pinned][: args.top]
         for r in shown:
             tuner = f"  tuner {r['tuner_ms']:.4f} ms" if r.get("tuner_ms") else ""
             print(f"  {r['mode']:10s} {r['x_cublas']:5.2f}x cuBLAS  {r['ms']:8.4f} ms (cuBLAS {r['cublas_ms']:.4f})"
@@ -164,9 +183,11 @@ def main() -> None:
     for shape, bs, sp, M in itertools.product(args.shapes, args.blocks, args.sparsity, ms_list):
         K, N = dims[shape]
         layer = build_linear("io_aware", K, N, block_size=bs, sparsity=sp, seed=args.seed,
-                             device=dev, dtype=dtype, kernel="v2")
+                             device=dev, dtype=dtype, kernel=args.impl)
         layer.sparsify()
         mm, vals = layer._mm, layer.w_vals.detach()
+        # v2's kernel object on the same storage, for the side-by-side row under --impl cuda
+        mm_v2 = mm if args.impl == "v2" else v2.matmul(mm.layout.unsqueeze(0), bs, "dds", dev)
         kept_bytes = vals.numel() * 2
         x = torch.randn(M, K, device=dev, dtype=dtype)
         dy = torch.randn(M, N, device=dev, dtype=dtype)
@@ -186,7 +207,40 @@ def main() -> None:
             sparse_fns = [lambda v=v: mm._forward(a, v) for v in vals_copies]
             row = dict(base, product="forward")
             group: list[dict] = []
-            for mode in args.decode_modes:
+            if args.impl == "cuda":
+                v2_fns = [lambda v=v: mm_v2._forward(a, v) for v in vals_copies]
+                want = mm_v2._forward(a, vals).float()
+                heuristic = bc.decode_config(M, mm.by_col, bs, dev)
+                cfgs = ([None] + ([] if args.autotuned_only else
+                                  [c for c in expand(cuda_grid) if cuda_decode_ok(c, bs)]) + [None])
+                for cfg in cfgs:
+                    bc.CONFIG_OVERRIDE["decode"] = cfg
+                    label = "heuristic" if cfg is None else "cuda"
+                    text = cfg_str(heuristic if cfg is None else cfg)
+                    try:
+                        got = mm._forward(a, vals).float()
+                        if float((got - want).abs().max() / want.abs().max()) > 2e-2:
+                            raise ValueError("output differs from v2's")
+                        del got
+                        t, t_cu = time_graph_paired(sparse_fns, ref_fns, args.repeats)
+                        emit(group, dict(row, mode=label, config=text, ms=t, cublas_ms=t_cu,
+                                         x_cublas=t / t_cu, gbps=kept_bytes / t / 1e6,
+                                         tflops=flops * (1 - sp) / t / 1e9))
+                    except Exception as exc:  # noqa: BLE001
+                        emit(group, failed(row, label, text, exc))
+                bc.CONFIG_OVERRIDE["decode"] = None
+                try:
+                    t, t_cu = time_graph_paired(v2_fns, ref_fns, args.repeats)
+                    emit(group, dict(row, mode="v2", config=f"v2: {v2._triton().dense_times_bsr.best_config}",
+                                     ms=t, cublas_ms=t_cu, x_cublas=t / t_cu, gbps=kept_bytes / t / 1e6,
+                                     tflops=flops * (1 - sp) / t / 1e9))
+                except Exception as exc:  # noqa: BLE001
+                    emit(group, failed(row, "v2", "", exc))
+                del want
+                args_modes = []
+            else:
+                args_modes = args.decode_modes
+            for mode in args_modes:
                 v2.DECODE_MODE = mode
                 atomic = mode == "atomic"
                 cfgs = [None] + ([] if args.autotuned_only else
@@ -225,7 +279,7 @@ def main() -> None:
                 cfgs = [c for c in expand(dxs_grid) if dxs_ok(c, bs, False, False)]
             else:
                 cfgs = [c for c in expand(sdd_grid) if sdd_ok(c, bs)]
-            if args.autotuned_only:
+            if args.autotuned_only or args.impl == "cuda":
                 cfgs = []
             tuner_ms: dict[str, float] = {}
             if args.tuner_top:
@@ -247,7 +301,7 @@ def main() -> None:
             want = None
             for cfg in [None] + cfgs + [None]:
                 v2.CONFIG_OVERRIDE[kernel] = cfg
-                label = "autotuned" if cfg is None else "explicit"
+                label = ("autotuned" if args.impl == "v2" else "cuda") if cfg is None else "explicit"
                 try:
                     # Every explicit config must reproduce the autotuned kernel's output.
                     got = sparse_fn().float()
