@@ -62,6 +62,7 @@ DXS_DEFAULT = {
 SDD_DEFAULT = {"TILE_M": [32, 64, 128], "TILE_I": [32, 64, 128], "TILE_J": [64, 128, 256],
                "num_warps": [4, 8], "num_stages": [3, 4]}
 CUDA_DECODE_DEFAULT = {"TILE_K": [32, 64, 128], "STAGES": [3, 4], "SPLIT_K": [1, 2, 4, 8, 16]}
+CUDA_TRAIN_DEFAULT = {"TILE_M": [128, 256], "TILE_K": [32, 64], "STAGES": [3, 4], "WARPS": [4, 8]}
 
 
 def parse_grid(text: str | None, default: dict) -> dict:
@@ -108,11 +109,17 @@ def cuda_decode_ok(cfg: dict, block: int) -> bool:
     return cfg["TILE_K"] <= block
 
 
+def cuda_train_ok(cfg: dict) -> bool:
+    return not (cfg["TILE_M"] == 256 and cfg["WARPS"] == 4)  # not in the extension's dispatch table
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--regime", choices=["train", "decode"], required=True)
     p.add_argument("--impl", choices=["v2", "cuda"], default="v2")
-    p.add_argument("--cuda-grid", default=None, help="decode regime, --impl cuda: grid over TILE_K, STAGES, SPLIT_K")
+    p.add_argument("--cuda-grid", default=None,
+                   help="--impl cuda: decode grid over TILE_K, STAGES, SPLIT_K; train grid over "
+                        "TILE_M, TILE_K, STAGES, WARPS")
     p.add_argument("--hidden", type=int, default=2048)
     p.add_argument("--inter", type=int, default=6144)
     p.add_argument("--m", type=int, nargs="+", default=None)
@@ -146,7 +153,7 @@ def main() -> None:
     torch.manual_seed(args.seed)
     dxs_grid = parse_grid(args.dxs_grid, DXS_DEFAULT[args.regime])
     sdd_grid = parse_grid(args.sdd_grid, SDD_DEFAULT)
-    cuda_grid = parse_grid(args.cuda_grid, CUDA_DECODE_DEFAULT)
+    cuda_grid = parse_grid(args.cuda_grid, CUDA_DECODE_DEFAULT if decode else CUDA_TRAIN_DEFAULT)
     bc = None
     if args.impl == "cuda":
         from spartan.kernels import blocksparse_cuda as bc
@@ -262,6 +269,39 @@ def main() -> None:
             cu = statistics.median(r["cublas_ms"] for r in group if not r["error"])
             report(f"decode forward {shape} M={M} K={K} N={N} block {bs} sparsity {sp}"
                    f"  cuBLAS {cu:.4f} ms = {N * K * 2 / cu / 1e6:.0f} GB/s", group)
+            if args.impl == "cuda" and shape == "gate_up":
+                # gate, up and silu(gate) * up as a unit: the fused CUDA launch against the
+                # three separate ops on the CUDA kernel and on v2, all paired with the dense
+                # gate + up + activation (two cuBLAS calls and the elementwise op).
+                row = dict(base, product="gate_up_act")
+                group = []
+                up_copies = [vals.clone() for _ in range(n_sparse)]
+                dense_up = [w_dense.clone() for _ in range(n_dense)]
+                act = torch.nn.functional.silu
+                ref3 = [lambda w=w, w2=w2: act(torch.nn.functional.linear(x, w)) * torch.nn.functional.linear(x, w2)
+                        for w, w2 in zip(dense_copies, dense_up)]
+                fused = [lambda v=v, v2_=v2_: bc.fused_gate_up(x, v, v2_, mm.by_col, bs)
+                         for v, v2_ in zip(vals_copies, up_copies)]
+                three = [lambda v=v, v2_=v2_: act(mm._forward(a, v)) * mm._forward(a, v2_)
+                         for v, v2_ in zip(vals_copies, up_copies)]
+                three_v2 = [lambda v=v, v2_=v2_: act(mm_v2._forward(a, v)) * mm_v2._forward(a, v2_)
+                            for v, v2_ in zip(vals_copies, up_copies)]
+                want = three_v2[0]().float()
+                for label, fns in (("fused", fused), ("unfused", three), ("v2", three_v2)):
+                    try:
+                        got = fns[0]().float().view_as(want)
+                        if float((got - want).abs().max() / want.abs().max()) > 2e-2:
+                            raise ValueError("output differs from v2's")
+                        t, t_cu = time_graph_paired(fns, ref3, args.repeats)
+                        emit(group, dict(row, mode=label, config=cfg_str(bc.decode_config(M, mm.by_col, bs, dev)),
+                                         ms=t, cublas_ms=t_cu, x_cublas=t / t_cu, gbps=2 * kept_bytes / t / 1e6,
+                                         tflops=2 * flops * (1 - sp) / t / 1e9))
+                    except Exception as exc:  # noqa: BLE001
+                        emit(group, failed(row, label, "", exc))
+                cu = statistics.median(r["cublas_ms"] for r in group if not r["error"])
+                report(f"decode gate+up+act {shape} M={M} K={K} N={N} block {bs} sparsity {sp}"
+                       f"  dense {cu:.4f} ms", group)
+                del up_copies, dense_up, ref3, fused, three, three_v2, want
             del vals_copies, dense_copies, ref_fns, sparse_fns
             torch.cuda.empty_cache()
             continue
@@ -279,7 +319,13 @@ def main() -> None:
                 cfgs = [c for c in expand(dxs_grid) if dxs_ok(c, bs, False, False)]
             else:
                 cfgs = [c for c in expand(sdd_grid) if sdd_ok(c, bs)]
-            if args.autotuned_only or args.impl == "cuda":
+            # Under --impl cuda the dense x sparse products run on the CUDA training kernel:
+            # the wrapper's heuristic first and last, the explicit grid between, then v2's
+            # autotuned kernel on the same storage as the comparison row.
+            use_cuda = args.impl == "cuda" and kernel == "dense_times_bsr"
+            if use_cuda:
+                cfgs = [] if args.autotuned_only else [c for c in expand(cuda_grid) if cuda_train_ok(c)]
+            elif args.autotuned_only or args.impl == "cuda":
                 cfgs = []
             tuner_ms: dict[str, float] = {}
             if args.tuner_top:
@@ -298,26 +344,48 @@ def main() -> None:
                     tuner_ms[cfg_str(d)] = first(t)
             # The autotuner's pick is timed first and last: the spread between the two is the
             # run-to-run noise floor for this group.
-            want = None
+            v2_calls = {
+                "forward": lambda: mm_v2._forward(a, vals),
+                "input_grad": lambda: mm_v2._grad_a(a, vals, dc),
+            }
+            want = v2_calls[product]().float() if use_cuda else None
             for cfg in [None] + cfgs + [None]:
-                v2.CONFIG_OVERRIDE[kernel] = cfg
-                label = ("autotuned" if args.impl == "v2" else "cuda") if cfg is None else "explicit"
+                if use_cuda:
+                    bc.CONFIG_OVERRIDE["train"] = cfg
+                    label = "heuristic" if cfg is None else "cuda"
+                    text = cfg_str(bc.train_config(M, mm.by_col, bs, dev) if cfg is None else cfg)
+                else:
+                    v2.CONFIG_OVERRIDE[kernel] = cfg
+                    label = ("autotuned" if args.impl == "v2" else "v2") if cfg is None else "explicit"
+                    text = "" if cfg is None else cfg_str(cfg)
                 try:
-                    # Every explicit config must reproduce the autotuned kernel's output.
+                    # Every explicit config must reproduce the reference output (the autotuned
+                    # kernel's, or v2's under --impl cuda).
                     got = sparse_fn().float()
                     if want is None:
                         want = got
                     elif float((got - want).abs().max() / want.abs().max()) > 2e-2:
-                        raise ValueError("output differs from the autotuned kernel's")
+                        raise ValueError("output differs from the reference kernel's")
                     del got
                     t, t_cu = time_paired(sparse_fn, dense_fn, args.repeats)
-                    text = str(getattr(v2._triton(), kernel).best_config) if cfg is None else cfg_str(cfg)
+                    if not use_cuda and cfg is None:
+                        text = str(getattr(v2._triton(), kernel).best_config)
                     emit(group, dict(row, mode=label, config=text, ms=t, cublas_ms=t_cu, x_cublas=t / t_cu,
                                      gbps=0.0, tflops=flops * (1 - sp) / t / 1e9,
                                      tuner_ms=tuner_ms.get(text, "")))
                 except Exception as exc:  # noqa: BLE001
-                    emit(group, failed(row, label, "" if cfg is None else cfg_str(cfg), exc))
+                    emit(group, failed(row, label, text, exc))
             v2.CONFIG_OVERRIDE[kernel] = None
+            if use_cuda:
+                bc.CONFIG_OVERRIDE["train"] = None
+                try:
+                    t, t_cu = time_paired(v2_calls[product], dense_fn, args.repeats)
+                    emit(group, dict(row, mode="v2", config=f"v2: {v2._triton().dense_times_bsr.best_config}",
+                                     ms=t, cublas_ms=t_cu, x_cublas=t / t_cu, gbps=0.0,
+                                     tflops=flops * (1 - sp) / t / 1e9, tuner_ms=""))
+                except Exception as exc:  # noqa: BLE001
+                    emit(group, failed(row, "v2", "", exc))
+            del want
             cu = statistics.median(r["cublas_ms"] for r in group if not r["error"])
             report(f"train {product} {shape} M={M} K={K} N={N} block {bs} sparsity {sp}  cuBLAS {cu:.4f} ms", group)
         torch.cuda.empty_cache()

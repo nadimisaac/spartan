@@ -1,10 +1,10 @@
 """GPU correctness of the CUDA block-sparse kernels (kernels/cuda/blocksparse.cu through
 kernels/blocksparse_cuda.py) against the masked dense product and against blocksparse_v2
 on the same storage: both block sizes, 50% and 80% sparsity, the decode rows (M = 1 to
-16, ragged included), the training rows (M = 2048 and 8192, which run on whichever path
-the wrapper routes them to), every template instantiation of the decode kernel as an
-explicit config, the two intra-block layouts (forward as stored, input gradient
-transposed), an empty block-row and the Qwen3-8B shapes. Builds the extension on first
+16, ragged included), the training rows (M = 2048 and 8192 on the training kernel),
+every template instantiation of the decode and training kernels as explicit configs
+(ragged M included), the two intra-block layouts (forward as stored, input gradient
+transposed), an empty block-row on both kernels and the Qwen3-8B shapes. Builds the extension on first
 use (a couple of minutes with nvcc).
 """
 
@@ -110,22 +110,68 @@ def test_every_decode_config(bs):
             bc.CONFIG_OVERRIDE["decode"] = saved
 
 
-def test_decode_runs_on_the_cuda_path():
-    """M <= 16 must not silently fall back to v2 (SPARTAN_CUDA_STRICT raises on fallback)."""
+def _train_configs():
+    return [dict(TILE_M=tm, TILE_K=tk, STAGES=st, WARPS=w)
+            for tm, tk, st, w in itertools.product([128, 256], [32, 64], [3, 4], [4, 8])
+            if not (tm == 256 and w == 4)]
+
+
+@pytest.mark.parametrize("bs", [64, 128])
+def test_every_train_config(bs):
+    """Every (TILE_M, TILE_K, STAGES, WARPS) instantiation of the training kernel on both
+    intra-block layouts at a ragged M (tiles past the end are zero-filled, never stored)
+    and at M = 17, the first row count past the decode kernel. Configs the extension
+    refuses (accumulators out of range, more shared memory than the device has) are
+    skipped as long as most of the grid runs."""
+    from spartan.kernels import blocksparse_cuda as bc
+
+    K, N = 8 * bs, 6 * bs
+    refused = []
+    for M in (17, 300):
+        x, b_dense, vals, layout_t = _problem(M, K, N, bs, 0.5, torch.bfloat16, seed=8)
+        dy = torch.randn((M, N), device="cuda", dtype=torch.bfloat16)
+        mm = bc.matmul(layout_t.unsqueeze(0), bs, "dds", "cuda")
+        y_ref = x.float() @ b_dense.float()
+        dx_ref = dy.float() @ b_dense.t().float()
+        saved = bc.CONFIG_OVERRIDE["train"]
+        try:
+            for cfg in _train_configs():
+                bc.CONFIG_OVERRIDE["train"] = cfg
+                try:
+                    y, dx = _forward_and_input_grad(mm, x, vals, dy)
+                except RuntimeError as exc:
+                    if "accumulators" in str(exc) or "shared memory" in str(exc):
+                        refused.append((M, cfg))
+                        continue
+                    raise
+                torch.testing.assert_close(y.float(), y_ref, msg=f"forward {cfg} M={M}", **TOL)
+                torch.testing.assert_close(dx.float(), dx_ref, msg=f"input grad {cfg} M={M}", **TOL)
+        finally:
+            bc.CONFIG_OVERRIDE["train"] = saved
+    assert len(refused) <= len(_train_configs()), refused
+
+
+def test_strict_mode_falls_back_only_where_no_kernel_exists():
+    """SPARTAN_CUDA_STRICT raises instead of falling back to v2: M = 16 and M = 17 both run
+    on the CUDA kernels (decode, then training); an operand view with a column stride
+    raises because no CUDA path takes it."""
     from spartan.kernels import blocksparse_cuda as bc
 
     bs, K, N = 64, 512, 384
-    x, b_dense, vals, layout_t = _problem(16, K, N, bs, 0.5, torch.bfloat16, seed=6)
+    x, b_dense, vals, layout_t = _problem(17, K, N, bs, 0.5, torch.bfloat16, seed=6)
     mm = bc.matmul(layout_t.unsqueeze(0), bs, "dds", "cuda")
     saved = bc.STRICT
     bc.STRICT = True
     try:
-        y = mm._forward(x.view(1, 1, 16, K), vals).view(16, N)
+        y16 = mm._forward(x[:16].view(1, 1, 16, K), vals).view(16, N)
+        y17 = mm._forward(x.view(1, 1, 17, K), vals).view(17, N)
+        strided = torch.randn((16, 2 * K), device="cuda", dtype=torch.bfloat16)[:, ::2]
         with pytest.raises(NotImplementedError):
-            mm._forward(torch.randn((17, K), device="cuda", dtype=torch.bfloat16).view(1, 1, 17, K), vals)
+            mm._forward(strided.unsqueeze(0).unsqueeze(0), vals)
     finally:
         bc.STRICT = saved
-    torch.testing.assert_close(y.float(), x.float() @ b_dense.float(), **TOL)
+    torch.testing.assert_close(y16.float(), x[:16].float() @ b_dense.float(), **TOL)
+    torch.testing.assert_close(y17.float(), x.float() @ b_dense.float(), **TOL)
 
 
 def test_empty_block_row_writes_zeros_and_split_reduction_is_repeatable():
@@ -149,6 +195,71 @@ def test_empty_block_row_writes_zeros_and_split_reduction_is_repeatable():
             assert torch.count_nonzero(y[:, 2 * bs:3 * bs]) == 0
     finally:
         bc.CONFIG_OVERRIDE["decode"] = saved
+    # The training kernel on the same layout: the empty block-row's CTAs store zeros.
+    xt = torch.randn((200, K), device="cuda", dtype=torch.bfloat16)
+    yt = mm._forward(xt.view(1, 1, 200, K), vals).view(200, N)
+    torch.testing.assert_close(yt.float(), xt.float() @ b_dense.float(), **TOL)
+    assert torch.count_nonzero(yt[:, 2 * bs:3 * bs]) == 0
+
+
+@pytest.mark.parametrize("bs", [64, 128])
+@pytest.mark.parametrize("M", [1, 16])
+def test_fused_gate_up_matches_the_two_products(M, bs):
+    """silu(x @ B_gate) * (x @ B_up) from one launch against the fp32 reference, on a
+    split that exercises the two-store reduction and on split 1."""
+    from spartan.kernels import blocksparse_cuda as bc
+
+    K, N = 8 * bs, 6 * bs
+    x, bg_dense, g_vals, layout_t = _problem(M, K, N, bs, 0.5, torch.bfloat16, seed=9)
+    layout = layout_t.t().contiguous()
+    wu = torch.randn((N, K), device="cuda", dtype=torch.bfloat16)
+    bu_dense = (wu * _mask(layout, bs, "cuda", torch.bfloat16)).t().contiguous()
+    u_vals = _compress(bu_dense, layout_t.to("cuda"), bs)
+    index = bc.BSRIndex(layout_t, "col", "cuda")
+    ref = torch.nn.functional.silu(x.float() @ bg_dense.float()) * (x.float() @ bu_dense.float())
+    saved = bc.CONFIG_OVERRIDE["decode"]
+    try:
+        for cfg in (dict(TILE_K=32, STAGES=3, SPLIT_K=4), dict(TILE_K=64, STAGES=4, SPLIT_K=1), None):
+            bc.CONFIG_OVERRIDE["decode"] = cfg
+            h = bc.fused_gate_up(x, g_vals, u_vals, index, bs)
+            torch.testing.assert_close(h.float(), ref, msg=f"fused {cfg}", **TOL)
+    finally:
+        bc.CONFIG_OVERRIDE["decode"] = saved
+
+
+def test_mlp_takes_the_fused_path_only_for_inference_at_decode_rows():
+    """SwiGLUMLP with kernel="cuda": under no_grad at M <= 16 the forward is the fused
+    launch; with autograd on, or past 16 rows, it is the three separate ops. All agree
+    with the dense masked MLP."""
+    from spartan.kernels import blocksparse_cuda as bc
+    from spartan.layers.mlp import SwiGLUMLP
+
+    hidden, inter, bs = 512, 768, 64
+    mlp = SwiGLUMLP(hidden, inter, "io_aware", block_size=bs, sparsity=0.5, seed=4, device="cuda",
+                    dtype=torch.bfloat16, kernel="cuda")
+    wg, wu, wd = (m.weight * m.mask() for m in (mlp.gate_proj, mlp.up_proj, mlp.down_proj))
+    mlp.sparsify()
+    calls = []
+    original = bc.fused_gate_up
+
+    def counting(*a, **k):
+        calls.append(a[0].shape[0])
+        return original(*a, **k)
+
+    bc.fused_gate_up = counting
+    try:
+        for M in (4, 16, 17):
+            x = torch.randn((1, M, hidden), device="cuda", dtype=torch.bfloat16)
+            ref = (torch.nn.functional.silu(x.float() @ wg.float().t()) * (x.float() @ wu.float().t())) @ wd.float().t()
+            with torch.no_grad():
+                y = mlp(x)
+            torch.testing.assert_close(y.float(), ref, **TOL)
+            y_grad = mlp(x)
+            torch.testing.assert_close(y_grad.float(), ref, **TOL)
+            assert y_grad.requires_grad
+    finally:
+        bc.fused_gate_up = original
+    assert calls == [4, 16], calls
 
 
 @pytest.mark.parametrize("shape", ["gate_up", "down"])

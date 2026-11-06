@@ -22,6 +22,7 @@ layout_kind="custom" and the seed is informational only.
 
 from __future__ import annotations
 
+import torch
 import torch.nn.functional as F
 from torch import nn
 
@@ -42,7 +43,39 @@ class SwiGLUMLP(nn.Module):
         self.act_fn = F.silu
 
     def forward(self, x):
-        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        h = self._fused_gate_up(x)
+        if h is None:
+            h = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
+        return self.down_proj(h)
+
+    def _fused_gate_up(self, x):
+        """gate, up and the activation in one launch on the CUDA decode kernel, or None.
+
+        Taken when autograd is off, both projections are sparsified with kernel "cuda" on
+        one layout, and the input has at most blocksparse_cuda.DECODE_M rows: the decode
+        step, where the three separate launches cost about as much as the weight bytes.
+        """
+        g, u = self.gate_proj, self.up_proj
+        if (torch.is_grad_enabled() or getattr(g, "kernel", None) != "cuda"
+                or getattr(u, "kernel", None) != "cuda" or not g.sparsified or not u.sparsified):
+            return None
+        x2d = x.reshape(-1, self.hidden_size)
+        from spartan.kernels import blocksparse_cuda as bc
+
+        if not bc.fused_gate_up_supported(x2d, g.block_size) or not self._same_layout(g, u):
+            return None
+        h = bc.fused_gate_up(x2d, g.w_vals, u.w_vals, g._mm.by_col, g.block_size)
+        return h.view(*x.shape[:-1], self.intermediate_size)
+
+    def _same_layout(self, g, u) -> bool:
+        """gate and up share one block layout (checked once per layout version, since a
+        decode loop calls this per token)."""
+        key = (g.layout.data_ptr(), g.layout._version, u.layout.data_ptr(), u.layout._version)
+        cached = getattr(self, "_same_layout_cache", None)
+        if cached is None or cached[0] != key:
+            same = g.layout.shape == u.layout.shape and bool(torch.equal(g.layout, u.layout))
+            self._same_layout_cache = (key, same)
+        return self._same_layout_cache[1]
 
     # -- sparse lifecycle, forwarded to whichever projections support it ------------------
 
