@@ -121,6 +121,18 @@ def test_train_scope_layers_also_trains_attention_but_not_embeddings():
     assert all(".layers." in n for n in moved)  # embeddings and the final norm are frozen
 
 
+def test_other_lr_scale_zero_freezes_the_non_mlp_weights_in_effect():
+    model = _pruned_tiny_model()
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    heal_mod.heal(model, _tokens(n=6), {}, steps=2, lr=1e-3, batch_size=2, block_size=BS, warmup=1,
+                  train_scope="layers", other_lr_scale=0.0, weight_decay=0.0)
+    for n, p in model.named_parameters():
+        if ".layers." in n and ".mlp." not in n:
+            assert torch.equal(p, before[n]), n
+        elif ".mlp." in n:
+            assert not torch.equal(p, before[n]), n
+
+
 def test_gradual_pruning_reaches_the_target_and_never_restores_a_dropped_block():
     model = _tiny_qwen3()
     calib = [_tokens(), _tokens(n=2)]

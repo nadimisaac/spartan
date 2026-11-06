@@ -88,7 +88,7 @@ FIELDS = ["model", "criterion", "block_size", "sparsity", "skip_layers", "protoc
           # recovery options; ppl_* above are WikiText-2 test, ppl_heldout_* are held-out
           # windows of the training source when that is not WikiText-2
           "train_data", "loss", "teacher", "ppl_teacher", "kd_temp", "ce_weight", "train_scope",
-          "gradual_until", "kept_fraction", "ppl_heldout_dense", "ppl_heldout_healed",
+          "gradual_until", "other_lr_scale", "kept_fraction", "ppl_heldout_dense", "ppl_heldout_healed",
           "ppl_heldout_teacher", "curve"]
 
 
@@ -187,7 +187,7 @@ def heal(model, train_chunks: torch.Tensor, layouts_by_param: dict[str, torch.Te
          seed: int = 0, log_every: int = 20, teacher=None, kd_temp: float = 1.0,
          ce_weight: float = 0.0, train_scope: str = "mlp",
          gradual: GradualPruning | None = None, eval_every: int = 0, eval_fn=None,
-         curve: list | None = None) -> float:
+         curve: list | None = None, other_lr_scale: float = 1.0) -> float:
     """Fine-tune with the block layout enforced; returns the final step's loss.
 
     `layouts_by_param` maps a parameter name (as in `model.named_parameters()`) to its
@@ -196,7 +196,9 @@ def heal(model, train_chunks: torch.Tensor, layouts_by_param: dict[str, torch.Te
     block kept and lose blocks on its schedule instead. `train_scope` "mlp" trains the
     MLP weights only, "layers" everything inside the decoder layers. With `teacher`
     the loss is the logit distillation loss (plus `ce_weight` times the next-token
-    loss). Trained weights are held in fp32 and returned to their original dtype.
+    loss). With `train_scope` "layers", the non-MLP weights train at `other_lr_scale`
+    times the learning rate (they are not pruned, so they start at their optimum).
+    Trained weights are held in fp32 and returned to their original dtype.
     """
     if train_scope not in ("mlp", "layers"):
         raise ValueError(f"train_scope must be 'mlp' or 'layers', got {train_scope!r}")
@@ -256,8 +258,11 @@ def heal(model, train_chunks: torch.Tensor, layouts_by_param: dict[str, torch.Te
 
     remask()  # the pruned weights are already zero there; this is a no-op guard
     model.train()
-    opt = torch.optim.AdamW(trainable, lr=lr, betas=(0.9, 0.95), weight_decay=weight_decay,
-                            fused=cuda)
+    groups = [{"params": [p for n, p in params.items() if p.requires_grad and ".mlp." in n], "scale": 1.0},
+              {"params": [p for n, p in params.items() if p.requires_grad and ".mlp." not in n],
+               "scale": other_lr_scale}]
+    opt = torch.optim.AdamW([g for g in groups if g["params"]], lr=lr, betas=(0.9, 0.95),
+                            weight_decay=weight_decay, fused=cuda)
     timer = MLPTimer([layer.mlp for layer in decoder_layers(model)])
     g = torch.Generator().manual_seed(seed + 1)
     loss_val = float("nan")
@@ -265,7 +270,7 @@ def heal(model, train_chunks: torch.Tensor, layouts_by_param: dict[str, torch.Te
         if gradual is not None and step and step % gradual.every == 0 and step <= gradual.end_step:
             raise_sparsity(gradual.sparsity_at(step))
         for group in opt.param_groups:
-            group["lr"] = lr_at(step, steps, lr, schedule, warmup)
+            group["lr"] = lr_at(step, steps, lr, schedule, warmup) * group["scale"]
         idx = torch.randint(0, train_chunks.shape[0], (batch_size,), generator=g)
         batch = train_chunks[idx].to(device, non_blocking=True)
         with timer.step():
@@ -332,6 +337,8 @@ def main() -> None:
     p.add_argument("--ce-weight", type=float, default=0.0,
                    help="weight of the next-token loss added to the distillation loss")
     p.add_argument("--train-scope", default="mlp", choices=["mlp", "layers"])
+    p.add_argument("--other-lr-scale", type=float, default=1.0,
+                   help="learning-rate multiplier for the non-MLP weights of --train-scope layers")
     p.add_argument("--gradual-until", type=float, default=0.0,
                    help="fraction of the steps over which sparsity rises from 0 (0: one-shot prune and refit)")
     p.add_argument("--gradual-every", type=int, default=25)
@@ -428,7 +435,7 @@ def main() -> None:
                       block_size=args.block_size, schedule=args.schedule, warmup=args.warmup,
                       weight_decay=args.weight_decay, seed=args.seed, teacher=teacher,
                       kd_temp=args.kd_temp, ce_weight=args.ce_weight, train_scope=args.train_scope,
-                      gradual=gradual, eval_every=args.eval_every,
+                      gradual=gradual, eval_every=args.eval_every, other_lr_scale=args.other_lr_scale,
                       eval_fn=lambda: score(model, windows=8), curve=curve)
     seconds = round(time.time() - t0, 1)
     peak = torch.cuda.max_memory_allocated() / 1e9 if cuda else 0.0
@@ -452,7 +459,8 @@ def main() -> None:
                loss="distill" if args.distill else "next-token", teacher=teacher_name,
                ppl_teacher=ppl_teacher, kd_temp=args.kd_temp if args.distill else "",
                ce_weight=args.ce_weight if args.distill else "", train_scope=args.train_scope,
-               gradual_until=args.gradual_until, kept_fraction=round(kept_fraction, 4),
+               gradual_until=args.gradual_until, other_lr_scale=args.other_lr_scale,
+               kept_fraction=round(kept_fraction, 4),
                ppl_heldout_dense=ppl_heldout_dense, ppl_heldout_healed=ppl_heldout_healed,
                ppl_heldout_teacher=ppl_heldout_teacher,
                curve=" ".join(f"{a}:{b}" for a, b in curve))
