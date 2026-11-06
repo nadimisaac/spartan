@@ -43,6 +43,9 @@ recipe; each of these changes one thing about it:
   steps, with the layout re-chosen from current weights and activations every
   `--gradual-every` steps. A dropped block never comes back.
 - `--eval-every N` scores a few test windows during the run, for a curve.
+- `--hidden-weight W` adds W times the mean relative squared error between the
+  student's and the teacher's decoder-layer outputs to the distillation loss, so the
+  student gets a gradient at every layer, not only through the logits.
 - `--depth-span S` and `--down-shift D` make the sparsity non-uniform at the same
   parameter budget (`patch.sparsity_profile`): with S the sparsity rises linearly
   with depth from `--sparsity` - S/2 to + S/2; with D the down projection is pruned
@@ -94,7 +97,7 @@ FIELDS = ["model", "criterion", "block_size", "sparsity", "skip_layers", "protoc
           # windows of the training source when that is not WikiText-2
           "train_data", "loss", "teacher", "ppl_teacher", "kd_temp", "ce_weight", "train_scope",
           "gradual_until", "other_lr_scale", "kept_fraction", "ppl_heldout_dense", "ppl_heldout_healed",
-          "ppl_heldout_teacher", "curve", "depth_span", "down_shift"]
+          "ppl_heldout_teacher", "curve", "depth_span", "down_shift", "hidden_weight"]
 
 
 @dataclass
@@ -129,12 +132,24 @@ def distillation_loss(student_logits: torch.Tensor, teacher_logits: torch.Tensor
     return F.kl_div(s, t, reduction="batchmean") * temp * temp
 
 
+def hidden_state_loss(student_states, teacher_states) -> torch.Tensor:
+    """Mean over decoder layers of the student layer output's relative squared error
+    against the teacher's, sum((hs - ht)^2) / sum(ht^2), so every layer counts the same
+    whatever the scale of its residual stream."""
+    total = torch.zeros((), device=teacher_states[0].device)
+    for hs, ht in zip(student_states, teacher_states):
+        hs, ht = hs.float(), ht.float()
+        total = total + (hs - ht).pow(2).sum() / ht.pow(2).sum().clamp_min(1e-6)
+    return total / len(student_states)
+
+
 def distill_backward(model, teacher, batch: torch.Tensor, temp: float = 1.0,
-                     ce_weight: float = 0.0) -> torch.Tensor:
+                     ce_weight: float = 0.0, hidden_weight: float = 0.0) -> torch.Tensor:
     """Backpropagate the distillation loss of one batch; returns its (detached) value.
 
     The gradient is the one `distillation_loss(model(batch).logits, teacher(batch).logits)`
-    gives (plus `ce_weight` times the next-token loss), but the vocabulary-sized
+    gives (plus `ce_weight` times the next-token loss, plus `hidden_weight` times
+    `hidden_state_loss` over the decoder layers' outputs), but the vocabulary-sized
     tensors exist for one sequence at a time. The decoder runs once with its graph
     kept; the output head and the loss then run sequence by sequence on a detached
     copy of the final hidden states, each backward adding to that copy's gradient,
@@ -142,9 +157,14 @@ def distill_backward(model, teacher, batch: torch.Tensor, temp: float = 1.0,
     tokens and a 152k vocabulary this is 1.2 GB per logit tensor instead of 5 GB, and
     about 35 GB less at the peak.
     """
+    want_states = bool(hidden_weight)
     with torch.no_grad():
-        teacher_hidden = teacher.model(input_ids=batch).last_hidden_state
-    hidden = model.model(input_ids=batch).last_hidden_state
+        t_out = teacher.model(input_ids=batch, output_hidden_states=want_states)
+    s_out = model.model(input_ids=batch, output_hidden_states=want_states)
+    teacher_hidden, hidden = t_out.last_hidden_state, s_out.last_hidden_state
+    h_loss = None
+    if want_states:  # [0] is the embedding output, identical and untrained
+        h_loss = hidden_weight * hidden_state_loss(s_out.hidden_states[1:], t_out.hidden_states[1:])
     leaf = hidden.detach().requires_grad_(True)
     n = batch.shape[0]
     total = torch.zeros((), device=batch.device)
@@ -159,7 +179,11 @@ def distill_backward(model, teacher, batch: torch.Tensor, temp: float = 1.0,
         loss.backward()
         total += loss.detach().float()
         del teacher_logits, logits, loss
-    hidden.backward(leaf.grad)
+    if h_loss is None:
+        hidden.backward(leaf.grad)
+    else:
+        torch.autograd.backward([hidden, h_loss], [leaf.grad, None])
+        total += h_loss.detach().float()
     return total
 
 
@@ -196,7 +220,7 @@ def heal(model, train_chunks: torch.Tensor, layouts_by_param: dict[str, torch.Te
          steps: int, lr: float, batch_size: int, *, block_size: int = 64,
          schedule: str = "cosine", warmup: int = 10, weight_decay: float = 0.1,
          seed: int = 0, log_every: int = 20, teacher=None, kd_temp: float = 1.0,
-         ce_weight: float = 0.0, train_scope: str = "mlp",
+         ce_weight: float = 0.0, hidden_weight: float = 0.0, train_scope: str = "mlp",
          gradual: GradualPruning | None = None, eval_every: int = 0, eval_fn=None,
          curve: list | None = None, other_lr_scale: float = 1.0) -> float:
     """Fine-tune with the block layout enforced; returns the final step's loss.
@@ -292,7 +316,7 @@ def heal(model, train_chunks: torch.Tensor, layouts_by_param: dict[str, torch.Te
                     loss = model(input_ids=batch, labels=batch).loss
                     loss.backward()
                 else:
-                    loss = distill_backward(model, teacher, batch, kd_temp, ce_weight)
+                    loss = distill_backward(model, teacher, batch, kd_temp, ce_weight, hidden_weight)
             torch.nn.utils.clip_grad_norm_(trainable, 1.0)
             opt.step()
             opt.zero_grad(set_to_none=True)
@@ -349,6 +373,8 @@ def main() -> None:
     p.add_argument("--kd-temp", type=float, default=1.0)
     p.add_argument("--ce-weight", type=float, default=0.0,
                    help="weight of the next-token loss added to the distillation loss")
+    p.add_argument("--hidden-weight", type=float, default=0.0,
+                   help="with --distill: weight of the hidden-state loss over the decoder layers")
     p.add_argument("--train-scope", default="mlp", choices=["mlp", "layers"])
     p.add_argument("--other-lr-scale", type=float, default=1.0,
                    help="learning-rate multiplier for the non-MLP weights of --train-scope layers")
@@ -457,7 +483,8 @@ def main() -> None:
     final_loss = heal(model, train_chunks, layouts, args.steps, args.lr, args.batch_size,
                       block_size=args.block_size, schedule=args.schedule, warmup=args.warmup,
                       weight_decay=args.weight_decay, seed=args.seed, teacher=teacher,
-                      kd_temp=args.kd_temp, ce_weight=args.ce_weight, train_scope=args.train_scope,
+                      kd_temp=args.kd_temp, ce_weight=args.ce_weight, hidden_weight=args.hidden_weight,
+                      train_scope=args.train_scope,
                       gradual=gradual, eval_every=args.eval_every, other_lr_scale=args.other_lr_scale,
                       eval_fn=lambda: score(model, windows=8), curve=curve)
     seconds = round(time.time() - t0, 1)
@@ -487,7 +514,8 @@ def main() -> None:
                ppl_heldout_dense=ppl_heldout_dense, ppl_heldout_healed=ppl_heldout_healed,
                ppl_heldout_teacher=ppl_heldout_teacher,
                curve=" ".join(f"{a}:{b}" for a, b in curve),
-               depth_span=args.depth_span, down_shift=args.down_shift)
+               depth_span=args.depth_span, down_shift=args.down_shift,
+               hidden_weight=args.hidden_weight if args.distill else "")
     out.parent.mkdir(parents=True, exist_ok=True)
     new_file = not out.exists()
     with out.open("a", newline="") as f:

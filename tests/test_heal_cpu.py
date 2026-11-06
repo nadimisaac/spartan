@@ -171,8 +171,8 @@ def test_gradual_pruning_reaches_the_target_and_never_restores_a_dropped_block()
     assert decoder_layers(model)[0].mlp.gate_proj.weight.ne(0).all()
 
 
-@pytest.mark.parametrize("ce_weight", [0.0, 0.5])
-def test_distill_backward_gives_the_gradient_of_the_whole_batch_loss(ce_weight):
+@pytest.mark.parametrize("ce_weight, hidden_weight", [(0.0, 0.0), (0.5, 0.0), (0.0, 2.0)])
+def test_distill_backward_gives_the_gradient_of_the_whole_batch_loss(ce_weight, hidden_weight):
     import copy
 
     import torch.nn.functional as F
@@ -184,15 +184,22 @@ def test_distill_backward_gives_the_gradient_of_the_whole_batch_loss(ce_weight):
             p.add_(0.05 * torch.randn(p.shape, generator=torch.Generator().manual_seed(3)))
     x = _tokens(n=3)
 
-    logits = student(input_ids=x).logits
-    ref = heal_mod.distillation_loss(logits, teacher(input_ids=x).logits)
+    s_out = student(input_ids=x, output_hidden_states=True)
+    t_out = teacher(input_ids=x, output_hidden_states=True)
+    logits = s_out.logits
+    ref = heal_mod.distillation_loss(logits, t_out.logits)
     if ce_weight:  # mean over the batch's predicted tokens, as the model's own loss is
         ref = ref + ce_weight * F.cross_entropy(logits[:, :-1].reshape(-1, 256), x[:, 1:].reshape(-1))
+    if hidden_weight:
+        assert len(s_out.hidden_states) == 3  # embeddings and two decoder layers
+        rel = [((a.float() - b.float()).pow(2).sum() / b.float().pow(2).sum())
+               for a, b in zip(s_out.hidden_states[1:], t_out.hidden_states[1:])]
+        ref = ref + hidden_weight * sum(rel) / 2
     ref.backward()
     want = {n: p.grad.clone() for n, p in student.named_parameters() if p.grad is not None and ".layers." in n}
     student.zero_grad()
 
-    got = heal_mod.distill_backward(student, teacher, x, 1.0, ce_weight)
+    got = heal_mod.distill_backward(student, teacher, x, 1.0, ce_weight, hidden_weight)
     assert got.item() == pytest.approx(ref.item(), rel=1e-5)
     for n, p in student.named_parameters():
         if n in want:
