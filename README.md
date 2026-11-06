@@ -62,8 +62,14 @@ sequential block-row refit plus a short heal; and two baselines measured on 2026
 NVIDIA's 2:4 kernel at 50% the block-sparse kernel is ahead in training and in decode
 and level or behind on large forward products, and a dense Qwen3-0.6B given the same
 fine-tune reads a better perplexity (13.8) than the block-pruned Qwen3-1.7B at 50%
-(24.5) or 80% (47.8), so the speed results are not yet a quality claim; all CSVs are
-under `results/`. The block-sparse kernel
+(24.5) or 80% (47.8), so the speed results are not yet a quality claim; and the first
+day of a dedicated accuracy track
+([§12.9](docs/REBUILD_PLAN.md#129-status-after-the-first-accuracy-day-2026-11-06)):
+under an out-of-domain protocol (FineWeb-Edu training, WikiText-2 test unseen) with
+distillation at a tenfold higher learning rate, attention trainable and gradual
+pruning, 33M tokens take the block-pruned 1.7B to 26.2 at 50% and 35.2 at 80% against
+18.6 for the distilled dense 0.6B, still falling, with the remaining gap priced at
+about $0.08 per million recovery tokens; all CSVs are under `results/`. The block-sparse kernel
 (`kernels/blocksparse_v2.py`) and the four layer implementations have a pure-torch
 backend, so their autograd and checkpoint logic is tested on a laptop (`tests/`);
 `tests/gpu/` adds the Triton kernels. Spec tests are never weakened to make code
