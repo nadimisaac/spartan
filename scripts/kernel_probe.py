@@ -269,10 +269,11 @@ def main() -> None:
             cu = statistics.median(r["cublas_ms"] for r in group if not r["error"])
             report(f"decode forward {shape} M={M} K={K} N={N} block {bs} sparsity {sp}"
                    f"  cuBLAS {cu:.4f} ms = {N * K * 2 / cu / 1e6:.0f} GB/s", group)
-            if args.impl == "cuda" and shape == "gate_up":
-                # gate, up and silu(gate) * up as a unit: the fused CUDA launch against the
-                # three separate ops on the CUDA kernel and on v2, all paired with the dense
-                # gate + up + activation (two cuBLAS calls and the elementwise op).
+            if shape == "gate_up":
+                # gate, up and silu(gate) * up as a unit: the fused launch (v2's GATE_UP
+                # kernel, and the CUDA one under --impl cuda) against the three separate ops
+                # on each kernel, all paired with the dense gate + up + activation (two
+                # cuBLAS calls and the elementwise op).
                 row = dict(base, product="gate_up_act")
                 group = []
                 up_copies = [vals.clone() for _ in range(n_sparse)]
@@ -286,14 +287,21 @@ def main() -> None:
                          for v, v2_ in zip(vals_copies, up_copies)]
                 three_v2 = [lambda v=v, v2_=v2_: act(mm_v2._forward(a, v)) * mm_v2._forward(a, v2_)
                             for v, v2_ in zip(vals_copies, up_copies)]
+                fused_v2 = [lambda v=v, v2_=v2_: v2.fused_gate_up(x, v, v2_, mm_v2.by_col, bs)
+                            for v, v2_ in zip(vals_copies, up_copies)]
                 want = three_v2[0]().float()
-                for label, fns in (("fused", fused), ("unfused", three), ("v2", three_v2)):
+                variants = [("v2_fused", fused_v2), ("v2", three_v2)]
+                if args.impl == "cuda":
+                    variants = [("fused", fused), ("unfused", three)] + variants
+                for label, fns in variants:
                     try:
                         got = fns[0]().float().view_as(want)
                         if float((got - want).abs().max() / want.abs().max()) > 2e-2:
                             raise ValueError("output differs from v2's")
                         t, t_cu = time_graph_paired(fns, ref3, args.repeats)
-                        emit(group, dict(row, mode=label, config=cfg_str(bc.decode_config(M, mm.by_col, bs, dev)),
+                        text = (cfg_str(bc.decode_config(M, mm.by_col, bs, dev)) if label in ("fused", "unfused")
+                                else f"v2: {v2._triton().dense_times_bsr.best_config}")
+                        emit(group, dict(row, mode=label, config=text,
                                          ms=t, cublas_ms=t_cu, x_cublas=t / t_cu, gbps=2 * kept_bytes / t / 1e6,
                                          tflops=2 * flops * (1 - sp) / t / 1e9))
                     except Exception as exc:  # noqa: BLE001

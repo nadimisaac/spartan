@@ -181,12 +181,12 @@ def _triton():
 
     @triton.jit
     def _dense_times_bsr_kernel(
-        A, S, OUT, PTR, IDX, BID,
+        A, S, S2, OUT, PTR, IDX, BID,
         M, RI, LEN_MAX,
         stride_az, stride_am, stride_aj,
         stride_sz, s_i, s_j,
         stride_oz, stride_om, stride_oi,
-        BS: tl.constexpr, ATOMIC: tl.constexpr,
+        BS: tl.constexpr, ATOMIC: tl.constexpr, GATE_UP: tl.constexpr,
         TILE_M: tl.constexpr, TILE_N: tl.constexpr, TILE_K: tl.constexpr,
         GROUP_M: tl.constexpr, SPLIT_K: tl.constexpr,
         PREFETCH_INDEX: tl.constexpr, TRANS_DOT: tl.constexpr,
@@ -194,6 +194,10 @@ def _triton():
         S_T: tl.constexpr,  # not read here: the autotuner's key for "S is read transposed"
     ):
         # out[m, r*BS + i] = sum over kept blocks (r, j_blk) of A[m, j_blk*BS + jj] * S_blk[i, jj]
+        # GATE_UP: S2 is a second block store over the same index (the up projection), read
+        # at the same offsets into a second accumulator, and the store is
+        # silu(acc) * acc2: gate, up and the activation of a SwiGLU MLP from one launch
+        # and one pass over A. Direct stores only (the epilogue is not additive).
         SUB: tl.constexpr = BS // TILE_N  # output sub-tiles per block-row
         pid = tl.program_id(0)
         zs = tl.program_id(1)
@@ -228,6 +232,8 @@ def _triton():
 
         A += z.to(tl.int64) * stride_az
         S += z.to(tl.int64) * stride_sz
+        if GATE_UP:
+            S2 += z.to(tl.int64) * stride_sz
         OUT += z.to(tl.int64) * stride_oz
         a_rows = A + offs_m[:, None].to(tl.int64) * stride_am
 
@@ -242,6 +248,8 @@ def _triton():
             acc = tl.zeros((TILE_N, TILE_M), dtype=tl.float32)
         else:
             acc = tl.zeros((TILE_M, TILE_N), dtype=tl.float32)
+        if GATE_UP:
+            acc2 = tl.zeros_like(acc)
         # Load masks are only needed for ragged shapes. M_POW2 is the largest power of two
         # dividing M (capped), so M_POW2 % TILE_M == 0 means no row tile hangs over; and a
         # block-row's compacted length is a multiple of BS, so when TILE_K divides BS no K
@@ -280,24 +288,37 @@ def _triton():
                 a = tl.load(a_ptrs, mask=mask_k[None, :], other=0.0)
             else:
                 a = tl.load(a_ptrs)
-            s_ptrs = (
-                S + b_id[:, None].to(tl.int64) * (BS * BS)
+            s_off = (
+                b_id[:, None].to(tl.int64) * (BS * BS)
                 + jj[:, None] * s_j + offs_i[None, :] * s_i
             )
             if MASK_K:
-                s = tl.load(s_ptrs, mask=mask_k[:, None], other=0.0)
+                s = tl.load(S + s_off, mask=mask_k[:, None], other=0.0)
             else:
-                s = tl.load(s_ptrs)
+                s = tl.load(S + s_off)
             if TRANS_DOT:
                 acc = tl.dot(tl.trans(s), tl.trans(a), acc)
             else:
                 acc = tl.dot(a, s, acc)
+            if GATE_UP:
+                if MASK_K:
+                    s2 = tl.load(S2 + s_off, mask=mask_k[:, None], other=0.0)
+                else:
+                    s2 = tl.load(S2 + s_off)
+                if TRANS_DOT:
+                    acc2 = tl.dot(tl.trans(s2), tl.trans(a), acc2)
+                else:
+                    acc2 = tl.dot(a, s2, acc2)
             if PREFETCH_INDEX:
                 j_blk = j_next
                 b_id = b_next
 
         if TRANS_DOT:
             acc = tl.trans(acc)
+        if GATE_UP:
+            if TRANS_DOT:
+                acc2 = tl.trans(acc2)
+            acc = acc * tl.sigmoid(acc) * acc2  # silu(gate) * up, in fp32
 
         out_ptrs = (
             OUT + offs_m[:, None].to(tl.int64) * stride_om
@@ -409,13 +430,14 @@ def _triton():
     def _dxs_prune(configs, named_args, **kwargs):
         args = {**named_args, **kwargs}
         M, BS, atomic = args["M"], args["BS"], args["ATOMIC"]
+        two_stores = 2 if args.get("GATE_UP") else 1
         small = M <= DECODE_M
         keep = []
         for c in configs:
             k = c.kwargs
             if k["TILE_N"] > BS:
                 continue  # a program covers at most one block-row
-            per_thread = k["TILE_M"] * k["TILE_N"] // (32 * c.num_warps)  # fp32 acc registers
+            per_thread = two_stores * k["TILE_M"] * k["TILE_N"] // (32 * c.num_warps)  # fp32 acc registers
             if small:
                 # Decode regime: M <= 16 rows, so TILE_M = 16, 4 warps, and no lower bound
                 # on work per thread (with BS = 16 it would empty the list). Split-K only
@@ -507,7 +529,7 @@ def _triton():
     pinned = _pinned("SPARTAN_V2_CONFIG")
     dense_times_bsr = triton.autotune(
         configs=pinned or _dxs_configs(),
-        key=["M", "RI", "BS", "ATOMIC", "S_T"],
+        key=["M", "RI", "BS", "ATOMIC", "S_T", "GATE_UP"],
         prune_configs_by=None if pinned else {"early_config_prune": _dxs_prune},
         reset_to_zero=["OUT"],  # atomic path accumulates; keep tuning runs honest
         **autotune_kwargs,
@@ -583,12 +605,16 @@ def dense_times_bsr(A, vals, index: BSRIndex, s_i, s_j, out, block, backend="tri
     non-contiguous views (that is how dsd/sdd and the gradients reuse this one
     kernel); only their strides are passed down.
     """
-    Z, M, _ = A.shape
     if backend == "torch":
         _torch_dense_times_bsr(A, vals, index, s_i, s_j, out, block)
         return out
+    atomic = _use_atomic(A.shape[1], out.shape[-1], A.device)
+    return _launch_dense_times_bsr(A, vals, index, s_i, s_j, out, block, vals2=None, atomic=atomic)
+
+
+def _launch_dense_times_bsr(A, vals, index, s_i, s_j, out, block, *, vals2, atomic):
+    Z, M, _ = A.shape
     t = _triton()
-    atomic = _use_atomic(M, out.shape[-1], A.device)
     target = out
     if atomic:
         # split-K partial sums land in fp32 via atomics; cast into the real output after
@@ -600,14 +626,14 @@ def dense_times_bsr(A, vals, index: BSRIndex, s_i, s_j, out, block, backend="tri
     override = CONFIG_OVERRIDE["dense_times_bsr"]
     kernel = t.dense_times_bsr.fn if override else t.dense_times_bsr
     consts = dict(
-        BS=block, ATOMIC=atomic, PREFETCH_INDEX=PREFETCH_INDEX,
+        BS=block, ATOMIC=atomic, GATE_UP=vals2 is not None, PREFETCH_INDEX=PREFETCH_INDEX,
         UNMASKED=UNMASKED_LOADS, M_POW2=min(M & -M, 1024),
         S_T=s_i == block and block > 1,
     )
     if override:  # an explicit config bypasses the autotuner, which otherwise sets TRANS_DOT
         consts = {"TRANS_DOT": 0, **consts, **override}
     kernel[grid](
-        A, vals, target, index.ptr, index.idx, index.bid,
+        A, vals, vals if vals2 is None else vals2, target, index.ptr, index.idx, index.bid,
         M, index.n_rows, index.max_nnz * block,
         A.stride(0), A.stride(1), A.stride(2),
         vals.stride(0), s_i, s_j,
@@ -617,6 +643,37 @@ def dense_times_bsr(A, vals, index: BSRIndex, s_i, s_j, out, block, backend="tri
     if atomic:
         out.copy_(target)
     return out
+
+
+def fused_gate_up_supported(x2d: torch.Tensor, block: int) -> bool:
+    """Whether `fused_gate_up` takes this input: a 2-D view of at most DECODE_M rows."""
+    return x2d.dim() == 2 and 1 <= x2d.shape[0] <= DECODE_M
+
+
+def fused_gate_up(x2d: torch.Tensor, gate_vals: torch.Tensor, up_vals: torch.Tensor,
+                  index: BSRIndex, block: int, backend: str = "triton") -> torch.Tensor:
+    """h = silu(x @ B_gate) * (x @ B_up) in one launch: (M, n_rows*block) for x2d (M, K).
+
+    `gate_vals` and `up_vals` are the two projections' (1, nnz, block, block) stores over
+    one layout; `index` is that layout's by-column index (the forward's). The kernel
+    reads both stores at every step of one pass over A and applies the activation in
+    the epilogue, so the decode step's gate, up and silu*mul are one launch instead of
+    three. Inference only: nothing is saved for a backward pass. Direct stores (no
+    split-K), whatever `_use_atomic` would say, since the epilogue is not additive.
+    """
+    M = x2d.shape[0]
+    if not fused_gate_up_supported(x2d, block):
+        raise NotImplementedError(f"fused gate/up takes M <= {DECODE_M} rows, got {tuple(x2d.shape)}")
+    A3 = x2d.reshape(1, M, -1)
+    out = torch.empty((1, M, index.n_rows * block), dtype=x2d.dtype, device=x2d.device)
+    if backend == "torch":
+        gate = torch.empty_like(out)
+        _torch_dense_times_bsr(A3, gate_vals, index, 1, block, gate, block)
+        _torch_dense_times_bsr(A3, up_vals, index, 1, block, out, block)
+        out.mul_(torch.nn.functional.silu(gate.float()).to(out.dtype))
+        return out[0]
+    _launch_dense_times_bsr(A3, gate_vals, index, 1, block, out, block, vals2=up_vals, atomic=False)
+    return out[0]
 
 
 def bsr_from_dense(A, B, index: BSRIndex, s_i, s_j, vals_out, block, backend="triton"):

@@ -49,22 +49,30 @@ class SwiGLUMLP(nn.Module):
         return self.down_proj(h)
 
     def _fused_gate_up(self, x):
-        """gate, up and the activation in one launch on the CUDA decode kernel, or None.
+        """gate, up and the activation in one launch on the decode kernel, or None.
 
-        Taken when autograd is off, both projections are sparsified with kernel "cuda" on
-        one layout, and the input has at most blocksparse_cuda.DECODE_M rows: the decode
-        step, where the three separate launches cost about as much as the weight bytes.
+        Taken when autograd is off, both projections are sparsified on one layout with
+        the same kernel ("v2" or "cuda"), and the input has at most DECODE_M (16) rows:
+        the decode step, where the three separate launches cost about as much as the
+        weight bytes. The torch backend takes the same path through its emulation.
         """
         g, u = self.gate_proj, self.up_proj
-        if (torch.is_grad_enabled() or getattr(g, "kernel", None) != "cuda"
-                or getattr(u, "kernel", None) != "cuda" or not g.sparsified or not u.sparsified):
+        kernel = getattr(g, "kernel", None)
+        if (torch.is_grad_enabled() or kernel not in ("v2", "cuda") or getattr(u, "kernel", None) != kernel
+                or not g.sparsified or not u.sparsified):
             return None
         x2d = x.reshape(-1, self.hidden_size)
-        from spartan.kernels import blocksparse_cuda as bc
+        if kernel == "cuda":
+            from spartan.kernels import blocksparse_cuda as module
 
-        if not bc.fused_gate_up_supported(x2d, g.block_size) or not self._same_layout(g, u):
+            extra = {}
+        else:
+            from spartan.kernels import blocksparse_v2 as module
+
+            extra = {"backend": g.backend}
+        if not module.fused_gate_up_supported(x2d, g.block_size) or not self._same_layout(g, u):
             return None
-        h = bc.fused_gate_up(x2d, g.w_vals, u.w_vals, g._mm.by_col, g.block_size)
+        h = module.fused_gate_up(x2d, g.w_vals, u.w_vals, g._mm.by_col, g.block_size, **extra)
         return h.view(*x.shape[:-1], self.intermediate_size)
 
     def _same_layout(self, g, u) -> bool:

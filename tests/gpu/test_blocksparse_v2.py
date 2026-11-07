@@ -136,3 +136,71 @@ def test_transposed_product_and_unmasked_loads(M, trans_dot, unmasked):
     torch.testing.assert_close(x.grad.float(), dout.float() @ w_masked_t.t().float(), **TOL)
     dw_t_ref = (x.detach().float().t() @ dout.float()) * _mask(layout, bs, device, torch.float32).t()
     torch.testing.assert_close(w_vals.grad.float(), _compress(dw_t_ref, layout_t.to(device), bs), **TOL)
+
+
+@pytest.mark.parametrize("bs", [64, 128])
+@pytest.mark.parametrize("M", [1, 16])
+def test_fused_gate_up_matches_the_two_products(M, bs):
+    """silu(x @ B_gate) * (x @ B_up) from one launch (GATE_UP) against the fp32 reference,
+    autotuned and pinned to a plain and a transposed-product config."""
+    from spartan.kernels import blocksparse_v2 as v2
+
+    K, N = 8 * bs, 6 * bs
+    layout = _layout(N // bs, K // bs, 0.5, 9)
+    layout_t = layout.t().contiguous()
+    mask = _mask(layout, bs, "cuda", torch.bfloat16)
+    wg = torch.randn((N, K), device="cuda", dtype=torch.bfloat16) * mask
+    wu = torch.randn((N, K), device="cuda", dtype=torch.bfloat16) * mask
+    g_vals = _compress(wg.t().contiguous(), layout_t.to("cuda"), bs)
+    u_vals = _compress(wu.t().contiguous(), layout_t.to("cuda"), bs)
+    index = v2.BSRIndex(layout_t, "col", "cuda")
+    x = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    ref = torch.nn.functional.silu(x.float() @ wg.float().t()) * (x.float() @ wu.float().t())
+    saved = v2.CONFIG_OVERRIDE["dense_times_bsr"]
+    try:
+        for cfg in (None,
+                    dict(TILE_M=16, TILE_N=32, TILE_K=64, GROUP_M=8, SPLIT_K=1, TRANS_DOT=0, num_warps=4, num_stages=3),
+                    dict(TILE_M=16, TILE_N=64, TILE_K=32, GROUP_M=8, SPLIT_K=1, TRANS_DOT=1, num_warps=4, num_stages=3)):
+            v2.CONFIG_OVERRIDE["dense_times_bsr"] = cfg
+            h = v2.fused_gate_up(x, g_vals, u_vals, index, bs)
+            torch.testing.assert_close(h.float(), ref, msg=f"fused {cfg}", **TOL)
+    finally:
+        v2.CONFIG_OVERRIDE["dense_times_bsr"] = saved
+    with pytest.raises(NotImplementedError):
+        v2.fused_gate_up(torch.randn((17, K), device="cuda", dtype=torch.bfloat16), g_vals, u_vals, index, bs)
+
+
+def test_mlp_takes_the_fused_path_only_for_inference_at_decode_rows():
+    """SwiGLUMLP on the default kernel: under no_grad at M <= 16 the forward is the fused
+    launch; with autograd on, or past 16 rows, it is the three separate ops. All agree
+    with the dense masked MLP."""
+    from spartan.kernels import blocksparse_v2 as v2
+    from spartan.layers.mlp import SwiGLUMLP
+
+    hidden, inter, bs = 512, 768, 64
+    mlp = SwiGLUMLP(hidden, inter, "io_aware", block_size=bs, sparsity=0.5, seed=4, device="cuda",
+                    dtype=torch.bfloat16)
+    assert mlp.gate_proj.kernel == "v2"
+    wg, wu, wd = (m.weight * m.mask() for m in (mlp.gate_proj, mlp.up_proj, mlp.down_proj))
+    mlp.sparsify()
+    calls = []
+    original = v2.fused_gate_up
+
+    def counting(*a, **k):
+        calls.append(a[0].shape[0])
+        return original(*a, **k)
+
+    v2.fused_gate_up = counting
+    try:
+        for M in (4, 16, 17):
+            x = torch.randn((1, M, hidden), device="cuda", dtype=torch.bfloat16)
+            ref = (torch.nn.functional.silu(x.float() @ wg.float().t()) * (x.float() @ wu.float().t())) @ wd.float().t()
+            with torch.no_grad():
+                y = mlp(x)
+            torch.testing.assert_close(y.float(), ref, **TOL)
+            y_grad = mlp(x)
+            torch.testing.assert_close(y_grad.float(), ref, **TOL)
+            assert y_grad.requires_grad
+    finally:
+        v2.fused_gate_up = original
+    assert calls == [4, 16], calls

@@ -151,3 +151,32 @@ def test_swiglu_mlp_shapes_shared_layout_and_hf_names():
     dense = SwiGLUMLP(hidden, inter, "dense")
     assert isinstance(dense.gate_proj, torch.nn.Linear)
     dense.sparsify()  # no-op for dense impls
+
+
+def test_swiglu_mlp_fused_gate_up_on_the_torch_backend():
+    """Under no_grad at M <= 16 the MLP takes blocksparse_v2.fused_gate_up (the torch
+    emulation here); with autograd on, or past 16 rows, the three separate ops. Same
+    numbers either way."""
+    from spartan.kernels import blocksparse_v2 as v2
+
+    hidden, inter = 64, 96
+    mlp = SwiGLUMLP(hidden, inter, "io_aware", block_size=16, sparsity=0.5, seed=3, backend="torch")
+    mlp.sparsify()
+    calls = []
+    original = v2.fused_gate_up
+
+    def counting(*a, **k):
+        calls.append(a[0].shape[0])
+        return original(*a, **k)
+
+    v2.fused_gate_up = counting
+    try:
+        for rows in (3, 16, 17):
+            x = torch.randn((1, rows, hidden))
+            ref = mlp(x)  # autograd on: the three ops
+            with torch.no_grad():
+                y = mlp(x)
+            torch.testing.assert_close(y, ref, **TOL)
+    finally:
+        v2.fused_gate_up = original
+    assert calls == [3, 16], calls
