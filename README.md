@@ -67,9 +67,12 @@ day of a dedicated accuracy track
 ([§12.9](docs/REBUILD_PLAN.md#129-status-after-the-first-accuracy-day-2026-11-06)):
 under an out-of-domain protocol (FineWeb-Edu training, WikiText-2 test unseen) with
 distillation at a tenfold higher learning rate, attention trainable and gradual
-pruning, 33M tokens take the block-pruned 1.7B to 26.2 at 50% and 35.2 at 80% against
-18.6 for the distilled dense 0.6B, still falling, with the remaining gap priced at
-about $0.08 per million recovery tokens; all CSVs are under `results/`. The block-sparse kernel
+pruning, a mixed distillation loss and sparsity falling with depth, 131M tokens
+(about $10 on an H100) take the block-pruned 1.7B at 50% to 19.0 on WikiText-2 against
+18.6 for the distilled dense 0.6B and 16.8 for the dense 1.7B, and to 16.6 on held-out
+FineWeb against 18.4 and 16.3, still falling; 33M tokens had left it at 26.2, so the
+remaining gap is priced at about $0.08 per million recovery tokens; all CSVs are
+under `results/`. The block-sparse kernel
 (`kernels/blocksparse_v2.py`) and the four layer implementations have a pure-torch
 backend, so their autograd and checkpoint logic is tested on a laptop (`tests/`);
 `tests/gpu/` adds the Triton kernels. Spec tests are never weakened to make code
