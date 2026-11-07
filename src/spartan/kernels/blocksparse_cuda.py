@@ -44,7 +44,9 @@ DECODE_MIN_STEPS_PER_CTA = 3
 DECODE_MAX_SPLIT = 64
 # Training tiles (M > DECODE_M): TILE_M rows of A per CTA, WARPS warps (TILE_M 128 with
 # 4 or 8, 256 with 8), TILE_K reduction rows per stage (32 or 64), STAGES in flight.
-TRAIN_CONFIG = {64: dict(TILE_M=128, TILE_K=32, STAGES=4, WARPS=4),
+# The H100 probe (results/probe_cuda_train_h100.csv) put TILE_K 64 with 4 warps first in
+# every cell; TILE_K 32 costs 10-25% and 8 warps 5-10%, STAGES 3 against 4 is noise.
+TRAIN_CONFIG = {64: dict(TILE_M=128, TILE_K=64, STAGES=3, WARPS=4),
                 128: dict(TILE_M=128, TILE_K=64, STAGES=3, WARPS=4)}
 # Explicit configs for scripts/kernel_probe.py, or None for the heuristic:
 # decode: dict(TILE_K=, STAGES=, SPLIT_K=); train: dict(TILE_M=, TILE_K=, STAGES=, WARPS=).

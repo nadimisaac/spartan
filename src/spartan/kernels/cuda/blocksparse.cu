@@ -407,7 +407,13 @@ __global__ void __launch_bounds__(32 * WARPS_M * WARPS_N) bsr_train_kernel(
     const T* __restrict__ A, int64_t lda,
     const T* __restrict__ S,
     const int* __restrict__ ptr, const int* __restrict__ idx, const int* __restrict__ bid,
-    T* __restrict__ out, int64_t ldo, int M) {
+    T* __restrict__ out, int64_t ldo, int M, int debug) {
+  // debug (only compiled with -DSPARTAN_TRAIN_DEBUG, for diagnosis builds): 1 skips the
+  // ldmatrix/mma work, 2 skips every global load, 3 reads A rows 0..TILE_M-1 for every
+  // m-tile, 4 reads block 0 of S for every step. Production builds ignore it.
+#ifndef SPARTAN_TRAIN_DEBUG
+  (void)debug;
+#endif
   constexpr int THREADS = 32 * WARPS_M * WARPS_N;
   using Sm = TrainSmem<BS, TILE_M, TILE_K, STAGES>;
   constexpr int A_ROW_BYTES = Sm::A_ROW_BYTES;
@@ -432,6 +438,11 @@ __global__ void __launch_bounds__(32 * WARPS_M * WARPS_N) bsr_train_kernel(
 
   const int r = blockIdx.x;
   const int m0 = blockIdx.y * TILE_M;
+#ifdef SPARTAN_TRAIN_DEBUG
+  const int m0_load = debug == 3 ? 0 : m0;
+#else
+  const int m0_load = m0;
+#endif
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -444,8 +455,18 @@ __global__ void __launch_bounds__(32 * WARPS_M * WARPS_N) bsr_train_kernel(
   const int n_steps = (end - start) * STEPS_PER_BLOCK;
 
   auto slot_of = [&](int step) { return start + step / STEPS_PER_BLOCK; };
+  // Staging the block-row's index in shared memory was tried (2026-11-06, H100) and
+  // changed nothing: the per-iteration index load is not what binds this kernel.
+  auto index_at = [&](int slot, int& j, int& b) {
+    j = idx[slot];
+    b = bid[slot];
+  };
 
   auto issue = [&](int step, int buf, int j, int b) {
+#ifdef SPARTAN_TRAIN_DEBUG
+    if (debug == 2) return;
+    if (debug == 4) b = 0;
+#endif
     const int kk0 = (step % STEPS_PER_BLOCK) * TILE_K;
     const T* a_src = A + static_cast<int64_t>(j) * BS + kk0;
     unsigned char* a_dst = sA + buf * A_TILE_BYTES;
@@ -454,7 +475,7 @@ __global__ void __launch_bounds__(32 * WARPS_M * WARPS_N) bsr_train_kernel(
       const int c = tid + i * THREADS;
       const int row = c / A_CHUNKS_PER_ROW;
       const int cc = c - row * A_CHUNKS_PER_ROW;
-      const int m = m0 + row;
+      const int m = m0_load + row;
       const bool valid = m < M;
       const int64_t mrow = valid ? m : M - 1;  // a valid address even when nothing is read
       cp_async_16_zfill(smem_u32(a_dst + tile_offset<A_ROW_BYTES>(row, cc * 8)),
@@ -481,16 +502,13 @@ __global__ void __launch_bounds__(32 * WARPS_M * WARPS_N) bsr_train_kernel(
 #pragma unroll
   for (int s = 0; s < STAGES - 1; ++s) {
     if (s < n_steps) {
-      const int slot = slot_of(s);
-      issue(s, s, idx[slot], bid[slot]);
+      int j, b;
+      index_at(slot_of(s), j, b);
+      issue(s, s, j, b);
     }
     cp_async_commit();
   }
-  if (STAGES - 1 < n_steps) {
-    const int slot = slot_of(STAGES - 1);
-    pf_j = idx[slot];
-    pf_b = bid[slot];
-  }
+  if (STAGES - 1 < n_steps) index_at(slot_of(STAGES - 1), pf_j, pf_b);
 
   float acc[MT][NT][4];
 #pragma unroll
@@ -509,12 +527,11 @@ __global__ void __launch_bounds__(32 * WARPS_M * WARPS_N) bsr_train_kernel(
       const int s = t + STAGES - 1;
       if (s < n_steps) issue(s, s % STAGES, pf_j, pf_b);
       cp_async_commit();
-      if (s + 1 < n_steps) {
-        const int slot = slot_of(s + 1);
-        pf_j = idx[slot];
-        pf_b = bid[slot];
-      }
+      if (s + 1 < n_steps) index_at(slot_of(s + 1), pf_j, pf_b);
     }
+#ifdef SPARTAN_TRAIN_DEBUG
+    if (debug == 1) continue;
+#endif
     const unsigned char* a_tile = sA + (t % STAGES) * A_TILE_BYTES;
     const unsigned char* b_tile = sB + (t % STAGES) * B_TILE_BYTES;
 #pragma unroll
@@ -626,14 +643,18 @@ void launch_decode(const DecodeArgs& a) {
 
 template <typename T, int BS, bool S_TRANS, int NB, bool SILU_MUL>
 void dispatch_decode_tile(const DecodeArgs& a, int tile_k, int stages) {
+  // -DSPARTAN_FAST_BUILD (diagnosis builds only) keeps the default configs so a one-off
+  // build takes a minute instead of five.
+  if (tile_k == 64 && stages == 3) return launch_decode<T, BS, 64, 3, S_TRANS, NB, SILU_MUL>(a);
+#ifndef SPARTAN_FAST_BUILD
   if (tile_k == 32 && stages == 3) return launch_decode<T, BS, 32, 3, S_TRANS, NB, SILU_MUL>(a);
   if (tile_k == 32 && stages == 4) return launch_decode<T, BS, 32, 4, S_TRANS, NB, SILU_MUL>(a);
-  if (tile_k == 64 && stages == 3) return launch_decode<T, BS, 64, 3, S_TRANS, NB, SILU_MUL>(a);
   if (tile_k == 64 && stages == 4) return launch_decode<T, BS, 64, 4, S_TRANS, NB, SILU_MUL>(a);
   if constexpr (BS >= 128) {
     if (tile_k == 128 && stages == 3) return launch_decode<T, BS, 128, 3, S_TRANS, NB, SILU_MUL>(a);
     if (tile_k == 128 && stages == 4) return launch_decode<T, BS, 128, 4, S_TRANS, NB, SILU_MUL>(a);
   }
+#endif
   TORCH_CHECK(false, "unsupported decode config: TILE_K=", tile_k, " STAGES=", stages, " for block ", BS);
 }
 
@@ -754,6 +775,7 @@ struct TrainArgs {
   int M;
   int RI;
   int m_tiles;
+  int debug;
   cudaStream_t stream;
 };
 
@@ -775,7 +797,7 @@ void launch_train(const TrainArgs& a) {
   dim3 grid(a.RI, a.m_tiles);
   kernel<<<grid, threads, smem, a.stream>>>(
       static_cast<const T*>(a.A), a.lda, static_cast<const T*>(a.S), a.ptr, a.idx, a.bid,
-      static_cast<T*>(a.out), a.ldo, a.M);
+      static_cast<T*>(a.out), a.ldo, a.M, a.debug);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -799,9 +821,10 @@ void dispatch_train_tile(const TrainArgs& a, int tile_m, int tile_k, int stages,
 #define SPARTAN_TRAIN_CASE(TM, TK, ST, W)                                          \
   if (tile_m == TM && tile_k == TK && stages == ST && warps == W)                 \
     return launch_train_if_sane<T, BS, TM, TK, ST, W, S_TRANS>(a);
-  SPARTAN_TRAIN_CASE(128, 32, 3, 4)
   SPARTAN_TRAIN_CASE(128, 32, 4, 4)
   SPARTAN_TRAIN_CASE(128, 64, 3, 4)
+#ifndef SPARTAN_FAST_BUILD
+  SPARTAN_TRAIN_CASE(128, 32, 3, 4)
   SPARTAN_TRAIN_CASE(128, 64, 4, 4)
   SPARTAN_TRAIN_CASE(128, 32, 3, 8)
   SPARTAN_TRAIN_CASE(128, 32, 4, 8)
@@ -811,6 +834,7 @@ void dispatch_train_tile(const TrainArgs& a, int tile_m, int tile_k, int stages,
   SPARTAN_TRAIN_CASE(256, 32, 4, 8)
   SPARTAN_TRAIN_CASE(256, 64, 3, 8)
   SPARTAN_TRAIN_CASE(256, 64, 4, 8)
+#endif
 #undef SPARTAN_TRAIN_CASE
   TORCH_CHECK(false, "unsupported train config: TILE_M=", tile_m, " TILE_K=", tile_k, " STAGES=", stages,
               " WARPS=", warps, " (TILE_M 128 with 4 or 8 warps or 256 with 8; TILE_K 32 or 64; STAGES 3 or 4)");
@@ -833,7 +857,7 @@ void dispatch_train(const TrainArgs& a, int block, bool s_trans, int tile_m, int
 // block-sparse matrix, tiles of tile_m rows per CTA.
 void bsr_train(torch::Tensor A, torch::Tensor S, torch::Tensor ptr, torch::Tensor idx, torch::Tensor bid,
                torch::Tensor out, int64_t block, bool s_trans, int64_t tile_m, int64_t tile_k, int64_t stages,
-               int64_t warps) {
+               int64_t warps, int64_t debug) {
   TORCH_CHECK(A.is_cuda() && S.is_cuda() && out.is_cuda(), "tensors must be on the GPU");
   TORCH_CHECK(A.dim() == 2 && out.dim() == 2, "A and out must be 2-D");
   TORCH_CHECK(A.scalar_type() == S.scalar_type() && A.scalar_type() == out.scalar_type(), "dtype mismatch");
@@ -866,6 +890,7 @@ void bsr_train(torch::Tensor A, torch::Tensor S, torch::Tensor ptr, torch::Tenso
   a.M = static_cast<int>(M);
   a.RI = static_cast<int>(RI);
   a.m_tiles = static_cast<int>((M + tile_m - 1) / tile_m);
+  a.debug = static_cast<int>(debug);
   a.stream = at::cuda::getCurrentCUDAStream();
   if (A.scalar_type() == at::kBFloat16) {
     dispatch_train<__nv_bfloat16>(a, static_cast<int>(block), s_trans, static_cast<int>(tile_m),
@@ -884,6 +909,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("decode_scratch_floats", &decode_scratch_floats, "fp32 scratch elements the decode kernel needs");
   m.def("bsr_decode_gate_up", &bsr_decode_gate_up,
         "Fused decode gate/up product: silu(A x S_gate) * (A x S_up) on one block index, one launch");
-  m.def("bsr_train", &bsr_train, "Block-sparse product for any M on the compacted block store, tiles of tile_m rows");
+  m.def("bsr_train", &bsr_train, "Block-sparse product for any M on the compacted block store, tiles of tile_m rows",
+        py::arg("A"), py::arg("S"), py::arg("ptr"), py::arg("idx"), py::arg("bid"), py::arg("out"), py::arg("block"),
+        py::arg("s_trans"), py::arg("tile_m"), py::arg("tile_k"), py::arg("stages"), py::arg("warps"),
+        py::arg("debug") = 0);
   m.def("max_dynamic_smem", &max_dynamic_smem, "largest dynamic shared memory a CTA may opt into on the current device");
 }
