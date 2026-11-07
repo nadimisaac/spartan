@@ -178,6 +178,8 @@ def test_sparsity_profile_keeps_the_budget_and_rejects_impossible_values():
     assert sparsity_profile(0.5, [7]) == {7: (0.5, 0.5)}
     with pytest.raises(ValueError):
         sparsity_profile(0.9, layers, depth_span=0.4)
+    with pytest.raises(ValueError):  # exactly 1.0 at the first layer deletes its MLP
+        sparsity_profile(0.8, layers, depth_span=0.4)
 
 
 def test_sequential_prune_honours_a_per_layer_profile():

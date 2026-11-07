@@ -217,8 +217,9 @@ def sparsity_profile(sparsity: float, layers, *, depth_span: float = 0.0,
         pos = (k / (len(order) - 1) - 0.5) if len(order) > 1 else 0.0
         s = sparsity + depth_span * pos
         gu, dn = s + down_shift / 2, s - down_shift
-        if not (0.0 <= gu <= 1.0 and 0.0 <= dn <= 1.0):
-            raise ValueError(f"layer {i}: gate/up sparsity {gu:.3f}, down {dn:.3f} out of [0, 1]")
+        if not (0.0 <= gu < 1.0 and 0.0 <= dn < 1.0):
+            # 1.0 is excluded: it keeps no block, which deletes the MLP rather than pruning it.
+            raise ValueError(f"layer {i}: gate/up sparsity {gu:.3f}, down {dn:.3f} out of [0, 1)")
         profile[i] = (gu, dn)
     return profile
 
