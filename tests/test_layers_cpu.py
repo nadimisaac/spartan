@@ -153,11 +153,14 @@ def test_swiglu_mlp_shapes_shared_layout_and_hf_names():
     dense.sparsify()  # no-op for dense impls
 
 
-def test_swiglu_mlp_fused_gate_up_on_the_torch_backend():
-    """Under no_grad at M <= 16 the MLP takes blocksparse_v2.fused_gate_up (the torch
-    emulation here); with autograd on, or past 16 rows, the three separate ops. Same
-    numbers either way."""
+@pytest.mark.parametrize("pair", [True, False])
+def test_swiglu_mlp_fused_gate_up_on_the_torch_backend(pair, monkeypatch):
+    """Under no_grad the MLP takes blocksparse_v2.fused_gate_up (the torch emulation
+    here): at any row count by default, and only up to 16 rows with the pair switched
+    off (the behaviour before 2026-11-12). Same numbers as with autograd on either way."""
     from spartan.kernels import blocksparse_v2 as v2
+
+    monkeypatch.setattr(v2, "PAIR_GATE_UP", pair)
 
     hidden, inter = 64, 96
     mlp = SwiGLUMLP(hidden, inter, "io_aware", block_size=16, sparsity=0.5, seed=3, backend="torch")
@@ -173,10 +176,84 @@ def test_swiglu_mlp_fused_gate_up_on_the_torch_backend():
     try:
         for rows in (3, 16, 17):
             x = torch.randn((1, rows, hidden))
-            ref = mlp(x)  # autograd on: the three ops
+            ref = mlp(x)  # autograd on: the differentiable pair, or the three ops
             with torch.no_grad():
                 y = mlp(x)
             torch.testing.assert_close(y, ref, **TOL)
     finally:
         v2.fused_gate_up = original
-    assert calls == [3, 16], calls
+    assert calls == ([3, 16, 17] if pair else [3, 16]), calls
+
+
+# -- the gate/up pair for training (blocksparse_v2.swiglu_gate_up), torch backend -----------
+
+
+def _paired_mlp(seed=3):
+    hidden, inter = 64, 96
+    mlp = SwiGLUMLP(hidden, inter, "io_aware", block_size=16, sparsity=0.5, seed=seed, backend="torch")
+    mlp.sparsify()
+    return mlp, hidden
+
+
+def test_gate_up_pair_matches_the_three_ops_forward_and_backward(monkeypatch):
+    """With the pair switched on, a training forward goes through one differentiable
+    launch (swiglu_gate_up) and gives the same output and the same gradients for the
+    input and all three weight stores as the three separate ops."""
+    from spartan.kernels import blocksparse_v2 as v2
+
+    mlp, hidden = _paired_mlp()
+    params = [mlp.gate_proj.w_vals, mlp.up_proj.w_vals, mlp.down_proj.w_vals]
+    original = v2.swiglu_gate_up
+    for rows in (5, 40):
+        x = torch.randn((2, rows, hidden), requires_grad=True)
+        d_out = torch.randn((2, rows, hidden))
+
+        monkeypatch.setattr(v2, "PAIR_GATE_UP", False)
+        ref = mlp(x)
+        ref_grads = torch.autograd.grad(ref, [x, *params], d_out)
+
+        calls = []
+        monkeypatch.setattr(v2, "PAIR_GATE_UP", True)
+        monkeypatch.setattr(v2, "PAIR_SUM", rows == 5)  # both forms of the input gradient
+        monkeypatch.setattr(v2, "swiglu_gate_up", lambda *a: calls.append(a[0].shape[0]) or original(*a))
+        out = mlp(x)
+        grads = torch.autograd.grad(out, [x, *params], d_out)
+        assert calls == [2 * rows]
+        torch.testing.assert_close(out, ref, **TOL)
+        for got, want in zip(grads, ref_grads):
+            torch.testing.assert_close(got, want, **TOL)
+
+
+def test_gate_up_pair_serves_inference_at_any_row_count_and_frozen_inputs(monkeypatch):
+    """Switched on, the fused launch is no longer limited to 16 rows under no_grad, and
+    the differentiable pair skips the gradients nobody asked for."""
+    from spartan.kernels import blocksparse_v2 as v2
+
+    mlp, hidden = _paired_mlp(seed=5)
+    x = torch.randn((1, 40, hidden))
+    monkeypatch.setattr(v2, "PAIR_GATE_UP", False)
+    ref = mlp(x)
+    monkeypatch.setattr(v2, "PAIR_GATE_UP", True)
+    with torch.no_grad():
+        torch.testing.assert_close(mlp(x), ref, **TOL)
+    # x does not require grad: only the weight gradients are computed
+    out = mlp(x)
+    (d_gate,) = torch.autograd.grad(out.sum(), [mlp.gate_proj.w_vals])
+    monkeypatch.setattr(v2, "PAIR_GATE_UP", False)
+    (d_gate_ref,) = torch.autograd.grad(mlp(x).sum(), [mlp.gate_proj.w_vals])
+    torch.testing.assert_close(d_gate, d_gate_ref, **TOL)
+
+
+def test_gate_up_pair_is_not_taken_for_independent_layouts(monkeypatch):
+    from spartan.kernels import blocksparse_v2 as v2
+
+    mlp = SwiGLUMLP(64, 96, "io_aware", block_size=16, sparsity=0.5, seed=3, shared_gate_up=False,
+                    backend="torch")
+    mlp.sparsify()
+    monkeypatch.setattr(v2, "PAIR_GATE_UP", True)
+    monkeypatch.setattr(v2, "swiglu_gate_up", lambda *a: pytest.fail("pair taken on two layouts"))
+    monkeypatch.setattr(v2, "fused_gate_up", lambda *a, **k: pytest.fail("fused taken on two layouts"))
+    x = torch.randn((1, 20, 64), requires_grad=True)
+    mlp(x).sum().backward()
+    with torch.no_grad():
+        mlp(x)

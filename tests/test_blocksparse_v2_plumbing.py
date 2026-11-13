@@ -9,6 +9,7 @@ validate the two @triton.jit bodies (tests/gpu/test_blocksparse_v2.py).
 import pytest
 import torch
 
+from spartan.kernels import blocksparse_v2 as v2
 from spartan.kernels.blocksparse_v2 import BSRIndex, matmul
 
 torch.manual_seed(0)
@@ -163,3 +164,41 @@ def test_sdd_forward_and_grads_match_dense_reference(bs):
     dc_dense = _decompress(dc_vals, lay, bs)  # zero outside the layout
     torch.testing.assert_close(a.grad, dc_dense @ b.detach().t(), rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(b.grad, a.detach().t() @ dc_dense, rtol=1e-4, atol=1e-4)
+
+
+# -- pieces of the gate/up pair, torch backend ------------------------------------------------
+
+
+def test_swiglu_backward_matches_autograd():
+    g = torch.randn((7, 48), requires_grad=True)
+    u = torch.randn((7, 48), requires_grad=True)
+    dh = torch.randn((7, 48))
+    ref_g, ref_u = torch.autograd.grad(torch.nn.functional.silu(g) * u, [g, u], dh)
+    dg, du = v2.swiglu_backward(dh, g.detach(), u.detach(), backend="torch")
+    torch.testing.assert_close(dg, ref_g, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(du, ref_u, rtol=1e-5, atol=1e-6)
+
+
+def test_dense_times_bsr_sum_is_the_sum_of_the_two_products():
+    bs, R, C, M = 4, 5, 3, 6
+    layout = (torch.rand((R, C), generator=torch.Generator().manual_seed(2)) < 0.6).long()
+    layout[0, 0] = 1
+    index = v2.BSRIndex(layout, "row", "cpu")
+    vals, vals2 = torch.randn((2, 1, index.nnz, bs, bs)).unbind(0)
+    a, a2 = torch.randn((2, 1, M, C * bs)).unbind(0)
+    one, two, both = (torch.empty((1, M, R * bs)) for _ in range(3))
+    v2.dense_times_bsr(a, vals, index, bs, 1, one, bs, backend="torch")
+    v2.dense_times_bsr(a2, vals2, index, bs, 1, two, bs, backend="torch")
+    v2.dense_times_bsr_sum(a, a2, vals, vals2, index, bs, 1, both, bs, backend="torch")
+    torch.testing.assert_close(both, one + two, rtol=1e-5, atol=1e-6)
+    with pytest.raises(ValueError):
+        v2.dense_times_bsr_sum(a, a2[:, :3], vals, vals2, index, bs, 1, both, bs, backend="torch")
+
+
+def test_density_bucket_separates_sparsities_only_when_switched_on(monkeypatch):
+    dense = v2.BSRIndex(torch.ones((4, 16), dtype=torch.long), "row", "cpu")  # 16 kept per row
+    sparse = v2.BSRIndex(torch.eye(4, 16, dtype=torch.long), "row", "cpu")  # 1 kept per row
+    monkeypatch.setattr(v2, "TUNE_BY_DENSITY", False)
+    assert v2._density_bucket(dense) == v2._density_bucket(sparse) == 0
+    monkeypatch.setattr(v2, "TUNE_BY_DENSITY", True)
+    assert (v2._density_bucket(dense), v2._density_bucket(sparse)) == (4, 0)

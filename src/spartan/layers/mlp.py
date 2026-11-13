@@ -45,8 +45,30 @@ class SwiGLUMLP(nn.Module):
     def forward(self, x):
         h = self._fused_gate_up(x)
         if h is None:
+            h = self._paired_gate_up(x)
+        if h is None:
             h = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
         return self.down_proj(h)
+
+    def _paired_gate_up(self, x):
+        """gate, up and the activation as one differentiable launch on the v2 kernel, or None.
+
+        The training form of the fused launch (`blocksparse_v2.swiglu_gate_up`): one
+        forward launch, one elementwise backward kernel, one input-gradient launch and
+        the two weight gradients. Taken with autograd on when both projections are
+        sparsified on one layout with the v2 kernel, unless `blocksparse_v2.PAIR_GATE_UP`
+        is off (SPARTAN_V2_PAIR=0, the ablation).
+        """
+        g, u = self.gate_proj, self.up_proj
+        if (not torch.is_grad_enabled() or getattr(g, "kernel", None) != "v2"
+                or getattr(u, "kernel", None) != "v2" or not g.sparsified or not u.sparsified):
+            return None
+        from spartan.kernels import blocksparse_v2 as v2
+
+        if not v2.PAIR_GATE_UP or not self._same_layout(g, u):
+            return None
+        h = v2.swiglu_gate_up(x.reshape(-1, self.hidden_size), g.w_vals, u.w_vals, g._mm)
+        return h.view(*x.shape[:-1], self.intermediate_size)
 
     def _fused_gate_up(self, x):
         """gate, up and the activation in one launch on the decode kernel, or None.
@@ -54,7 +76,9 @@ class SwiGLUMLP(nn.Module):
         Taken when autograd is off, both projections are sparsified on one layout with
         the same kernel ("v2" or "cuda"), and the input has at most DECODE_M (16) rows:
         the decode step, where the three separate launches cost about as much as the
-        weight bytes. The torch backend takes the same path through its emulation.
+        weight bytes. The torch backend takes the same path through its emulation. The
+        v2 kernel takes it at any row count (prefill, evaluation) unless
+        `blocksparse_v2.PAIR_GATE_UP` is off.
         """
         g, u = self.gate_proj, self.up_proj
         kernel = getattr(g, "kernel", None)

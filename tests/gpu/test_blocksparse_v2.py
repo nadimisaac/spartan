@@ -140,9 +140,10 @@ def test_transposed_product_and_unmasked_loads(M, trans_dot, unmasked):
 
 @pytest.mark.parametrize("bs", [64, 128])
 @pytest.mark.parametrize("M", [1, 16])
-def test_fused_gate_up_matches_the_two_products(M, bs):
-    """silu(x @ B_gate) * (x @ B_up) from one launch (GATE_UP) against the fp32 reference,
-    autotuned and pinned to a plain and a transposed-product config."""
+def test_fused_gate_up_matches_the_two_products(M, bs, monkeypatch):
+    """silu(x @ B_gate) * (x @ B_up) from one launch (FUSE 1) against the fp32 reference,
+    autotuned and pinned to a plain and a transposed-product config. With the pair
+    switched off the launch refuses more than 16 rows, as it did before 2026-11-12."""
     from spartan.kernels import blocksparse_v2 as v2
 
     K, N = 8 * bs, 6 * bs
@@ -166,16 +167,21 @@ def test_fused_gate_up_matches_the_two_products(M, bs):
             torch.testing.assert_close(h.float(), ref, msg=f"fused {cfg}", **TOL)
     finally:
         v2.CONFIG_OVERRIDE["dense_times_bsr"] = saved
+    monkeypatch.setattr(v2, "PAIR_GATE_UP", False)
     with pytest.raises(NotImplementedError):
         v2.fused_gate_up(torch.randn((17, K), device="cuda", dtype=torch.bfloat16), g_vals, u_vals, index, bs)
 
 
-def test_mlp_takes_the_fused_path_only_for_inference_at_decode_rows():
-    """SwiGLUMLP on the default kernel: under no_grad at M <= 16 the forward is the fused
-    launch; with autograd on, or past 16 rows, it is the three separate ops. All agree
-    with the dense masked MLP."""
+@pytest.mark.parametrize("pair", [True, False])
+def test_mlp_takes_the_fused_path_only_for_inference_at_decode_rows(pair, monkeypatch):
+    """SwiGLUMLP on the default kernel: under no_grad the forward is the fused launch, at
+    any row count by default and only at M <= 16 with the pair switched off (then past 16
+    rows, and with autograd on, it is the three separate ops). All agree with the dense
+    masked MLP."""
     from spartan.kernels import blocksparse_v2 as v2
     from spartan.layers.mlp import SwiGLUMLP
+
+    monkeypatch.setattr(v2, "PAIR_GATE_UP", pair)
 
     hidden, inter, bs = 512, 768, 64
     mlp = SwiGLUMLP(hidden, inter, "io_aware", block_size=bs, sparsity=0.5, seed=4, device="cuda",
@@ -203,4 +209,168 @@ def test_mlp_takes_the_fused_path_only_for_inference_at_decode_rows():
             assert y_grad.requires_grad
     finally:
         v2.fused_gate_up = original
-    assert calls == [4, 16], calls
+    assert calls == ([4, 16, 17] if pair else [4, 16]), calls
+
+
+# -- the gate/up pair for training and the probe switches (2026-11-12, first run on Triton 3.9) --
+
+_TRAIN_CFG = dict(TILE_M=128, TILE_N=64, TILE_K=64, GROUP_M=8, SPLIT_K=1, num_warps=8, num_stages=3)
+_DECODE_CFG = dict(TILE_M=16, TILE_N=32, TILE_K=64, GROUP_M=8, SPLIT_K=1, num_warps=4, num_stages=3)
+
+
+def _pair_operands(M, bs, seed=9):
+    from spartan.kernels import blocksparse_v2 as v2
+
+    K, N = 8 * bs, 6 * bs
+    layout = _layout(N // bs, K // bs, 0.5, seed)
+    layout_t = layout.t().contiguous()
+    mask = _mask(layout, bs, "cuda", torch.bfloat16)
+    wg = torch.randn((N, K), device="cuda", dtype=torch.bfloat16) * mask
+    wu = torch.randn((N, K), device="cuda", dtype=torch.bfloat16) * mask
+    g_vals = _compress(wg.t().contiguous(), layout_t.to("cuda"), bs)
+    u_vals = _compress(wu.t().contiguous(), layout_t.to("cuda"), bs)
+    mm = v2.matmul(layout_t.unsqueeze(0), bs, "dds", "cuda")
+    x = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    return v2, mm, x, wg, wu, g_vals, u_vals
+
+
+@pytest.mark.parametrize("bs", [64, 128])
+@pytest.mark.parametrize("M", [16, 512, 600])
+def test_gate_up_pair_kernels_match_the_separate_products(M, bs):
+    """The three launches of the pair against fp32 references: the forward that keeps both
+    pre-activations (FUSE 2), the summed input gradient (FUSE 3) and the one-kernel
+    activation backward. Autotuned, then pinned to a plain and a transposed-product tile;
+    M = 600 is ragged, so the masked stores of all three outputs are covered."""
+    v2, mm, x, wg, wu, g_vals, u_vals = _pair_operands(M, bs)
+    N = wg.shape[0]
+    g_ref, u_ref = x.float() @ wg.float().t(), x.float() @ wu.float().t()
+    h_ref = torch.nn.functional.silu(g_ref) * u_ref
+    dg = torch.randn((M, N), device="cuda", dtype=torch.bfloat16)
+    du = torch.randn((M, N), device="cuda", dtype=torch.bfloat16)
+    dx_ref = dg.float() @ wg.float() + du.float() @ wu.float()
+    pinned = _DECODE_CFG if M <= 16 else _TRAIN_CFG
+    saved = v2.CONFIG_OVERRIDE["dense_times_bsr"]
+    try:
+        # autotuned on one cell only: each new (M, block, FUSE) key is a tune of about a
+        # hundred compiles, and twelve of them took the suite past an hour on the A100
+        tuned = (None,) if (M, bs) == (512, 64) else ()
+        for cfg in (*tuned, dict(pinned, TRANS_DOT=0), dict(pinned, TRANS_DOT=1)):
+            v2.CONFIG_OVERRIDE["dense_times_bsr"] = cfg
+            h, g, u = v2.gate_up_keep(x, g_vals, u_vals, mm.by_col, bs)
+            torch.testing.assert_close(g.float(), g_ref, msg=f"gate {cfg}", **TOL)
+            torch.testing.assert_close(u.float(), u_ref, msg=f"up {cfg}", **TOL)
+            torch.testing.assert_close(h.float(), h_ref, msg=f"act {cfg}", **TOL)
+            dx = torch.empty_like(x)
+            v2.dense_times_bsr_sum(dg[None], du[None], g_vals, u_vals, mm.by_row, bs, 1, dx[None], bs)
+            torch.testing.assert_close(dx.float(), dx_ref, msg=f"input gradient {cfg}", **TOL)
+    finally:
+        v2.CONFIG_OVERRIDE["dense_times_bsr"] = saved
+
+    # The reference differentiates at the same bf16 pre-activations the kernel is given:
+    # near silu'(g) = 0 (g about -1.28) a reference taken at the unrounded g differs from
+    # any bf16 computation by more than the tolerance (one element in 6144 on the A100).
+    g16, u16 = g_ref.to(torch.bfloat16), u_ref.to(torch.bfloat16)
+    g_leaf, u_leaf = g16.float().requires_grad_(True), u16.float().requires_grad_(True)
+    want_g, want_u = torch.autograd.grad(torch.nn.functional.silu(g_leaf) * u_leaf, [g_leaf, u_leaf], dg.float())
+    got_g, got_u = v2.swiglu_backward(dg, g16, u16)
+    torch.testing.assert_close(got_g.float(), want_g, **TOL)
+    torch.testing.assert_close(got_u.float(), want_u, **TOL)
+
+
+@pytest.mark.parametrize("M", [16, 512])
+def test_mlp_pair_matches_the_three_ops_with_gradients(M, monkeypatch):
+    """SwiGLUMLP with the pair switched on: the output and the gradients for the input and
+    the three stores agree with an fp32 reference of the same masked MLP, as closely as
+    the separate ops do, and the fused launch serves no_grad at a training row count.
+
+    The two bf16 paths round at different points of the chain (the pair computes the
+    activation and its backward from fp32 values), so they are not compared element by
+    element with each other: on the H100 5 of 147456 weight-gradient elements differed
+    by more than 0.02 (2026-11-12). Each is measured against the fp32 reference instead,
+    as root-mean-square error over root-mean-square value, and the pair must be within
+    2% and no worse than twice the separate ops' error."""
+    from spartan.kernels import blocksparse_v2 as v2
+    from spartan.layers.mlp import SwiGLUMLP
+
+    hidden, inter, bs = 512, 768, 64
+    mlp = SwiGLUMLP(hidden, inter, "io_aware", block_size=bs, sparsity=0.5, seed=4, device="cuda",
+                    dtype=torch.bfloat16)
+    projections = (mlp.gate_proj, mlp.up_proj, mlp.down_proj)
+    dense = [(m.weight * m.mask()).detach().float().requires_grad_(True) for m in projections]
+    mlp.sparsify()
+    params = [m.w_vals for m in projections]
+    x = torch.randn((1, M, hidden), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    d_out = torch.randn((1, M, hidden), device="cuda", dtype=torch.bfloat16)
+
+    x32 = x.detach().float().requires_grad_(True)
+    wg, wu, wd = dense
+    ref = (torch.nn.functional.silu(x32 @ wg.t()) * (x32 @ wu.t())) @ wd.t()
+    ref_dx, *ref_dw = torch.autograd.grad(ref, [x32, *dense], d_out.float())
+    ref_grads = [ref_dx] + [
+        _compress(dw.t().contiguous(), m.layout.t().contiguous(), bs) for dw, m in zip(ref_dw, projections)
+    ]
+
+    def rel_err(got, want):
+        return float((got.float() - want).pow(2).mean().sqrt() / want.pow(2).mean().sqrt())
+
+    errs = {}
+    for pair in (False, True):
+        monkeypatch.setattr(v2, "PAIR_GATE_UP", pair)
+        out = mlp(x)
+        grads = torch.autograd.grad(out, [x, *params], d_out)
+        errs[pair] = [rel_err(out, ref.detach())] + [rel_err(g, w) for g, w in zip(grads, ref_grads)]
+    with torch.no_grad():
+        assert rel_err(mlp(x), ref.detach()) < 2e-2
+    print("relative rms error (output, input, gate, up, down): separate", errs[False], "pair", errs[True])
+    for name, three, pair in zip(("output", "input", "gate", "up", "down"), errs[False], errs[True]):
+        assert pair < 2e-2, f"{name}: pair error {pair:.4f}"
+        assert pair <= 2 * three + 1e-4, f"{name}: pair error {pair:.4f} against {three:.4f} for the separate ops"
+
+
+@pytest.mark.parametrize("knobs", [
+    dict(LOOP_STAGES=3), dict(LOOP_STAGES=4, LOOP_UNROLL=2), dict(LOOP_UNROLL=2),
+    dict(EVICT_S="evict_first", EVICT_A="evict_last"), dict(EVICT_S="evict_last"),
+])
+def test_loop_and_cache_switches_leave_the_results_unchanged(knobs):
+    """tl.range's num_stages / loop_unroll_factor and the L2 eviction hints are speed
+    switches: forward, input gradient and weight gradient must not change with them."""
+    v2, mm, x, wg, _, g_vals, _ = _pair_operands(512, 64, seed=13)
+    x = x.requires_grad_(True)
+    g_vals = g_vals.requires_grad_(True)
+    loop = {k: v for k, v in knobs.items() if k.startswith("LOOP")}
+    saved = dict(v2.CONFIG_OVERRIDE)
+    v2.CONFIG_OVERRIDE["dense_times_bsr"] = dict(_TRAIN_CFG, TRANS_DOT=0, **knobs)
+    v2.CONFIG_OVERRIDE["bsr_from_dense"] = dict(TILE_M=64, TILE_I=64, TILE_J=128, num_warps=4,
+                                                num_stages=3, **loop)
+    try:
+        out = mm(x.view(1, 1, *x.shape), g_vals).view(x.shape[0], -1)
+        dout = torch.randn_like(out)
+        out.backward(dout)
+    finally:
+        v2.CONFIG_OVERRIDE.update(saved)
+    torch.testing.assert_close(out.float(), x.detach().float() @ wg.float().t(), **TOL)
+    torch.testing.assert_close(x.grad.float(), dout.float() @ wg.float(), **TOL)
+    layout_t = mm.layout
+    dw_t_ref = (x.detach().float().t() @ dout.float()) * _mask(layout_t.t(), 64, "cuda", torch.float32).t()
+    torch.testing.assert_close(g_vals.grad.float(), _compress(dw_t_ref, layout_t.to("cuda"), 64), **TOL)
+
+
+def test_density_keyed_autotune_tunes_each_sparsity(monkeypatch):
+    """With TUNE_BY_DENSITY on, two sparsities at one shape get separate tunes."""
+    from spartan.kernels import blocksparse_v2 as v2
+
+    monkeypatch.setattr(v2, "TUNE_BY_DENSITY", True)
+    bs, M = 64, 512
+    K, N = 16 * bs, 4 * bs
+    x = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    tuner = v2._triton().dense_times_bsr
+    before = len(tuner.cache)
+    for sparsity in (0.25, 0.9):
+        layout = _layout(N // bs, K // bs, sparsity, seed=3)
+        layout_t = layout.t().contiguous()
+        w = torch.randn((N, K), device="cuda", dtype=torch.bfloat16) * _mask(layout, bs, "cuda", torch.bfloat16)
+        vals = _compress(w.t().contiguous(), layout_t.to("cuda"), bs)
+        mm = v2.matmul(layout_t.unsqueeze(0), bs, "dds", "cuda")
+        out = mm(x.view(1, 1, M, K), vals).view(M, N)
+        torch.testing.assert_close(out.float(), x.float() @ w.float().t(), **TOL)
+    assert len(tuner.cache) == before + 2
