@@ -72,7 +72,12 @@ pruning, a mixed distillation loss and sparsity falling with depth, 131M tokens
 18.6 for the distilled dense 0.6B and 16.8 for the dense 1.7B, and to 16.6 on held-out
 FineWeb against 18.4 and 16.3, and at 80% to 23.9 and 19.3, both still falling; 33M
 tokens had left them at 26.2 and 35.2, so the remaining gaps are priced at about $0.08
-per million recovery tokens; all CSVs are under `results/`. The block-sparse kernel
+per million recovery tokens; and a Triton-only kernel round on 2026-11-12
+([§12.12](docs/REBUILD_PLAN.md#1212-the-triton-round-2026-11-12)): Triton 3.9, a
+gate/up pair launch for training and an autotune key that carries the sparsity take
+the training step to 5-10% faster than dense at 50% and 16-18% at 80% on the H100
+(14-15% and 24-25% on the A100), and 8B decode on the H100 to +22% and +40% tokens/s;
+all CSVs are under `results/`. The block-sparse kernel
 (`kernels/blocksparse_v2.py`) and the four layer implementations have a pure-torch
 backend, so their autograd and checkpoint logic is tested on a laptop (`tests/`);
 `tests/gpu/` adds the Triton kernels. Spec tests are never weakened to make code
