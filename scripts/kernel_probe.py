@@ -25,7 +25,15 @@ it. The autotuner keys on shape but not sparsity, so in a multi-sparsity run the
         --m 1 16 --dxs-grid "TILE_N=16,32,64;TILE_K=32,64,128;num_stages=2,3,4,6"
 
 Grids are "KEY=v1,v2;KEY=v1" strings over the kernel's constexprs plus num_warps and
-num_stages; unspecified keys take the regime's default list below.
+num_stages; unspecified keys take the regime's default list below. A value may also be
+`none` or a word, for the loop and cache switches:
+
+    --dxs-grid "TILE_M=256;TILE_N=64;TILE_K=64;num_warps=8;LOOP_STAGES=none,3,4;LOOP_UNROLL=none,2"
+    --dxs-grid "TILE_N=64;TILE_K=64;EVICT_S=,evict_first;EVICT_A=,evict_last"   (decode)
+
+`--pair` (train regime, gate/up shape) adds the gate/up pair: the fused forward, the
+fused input gradient and the one-kernel activation backward, each beside the separate
+ops it replaces.
 
 `--impl cuda` probes the CUDA kernels (kernels/blocksparse_cuda.py) instead: in the
 decode regime the grid is `--cuda-grid "TILE_K=32,64;STAGES=3,4;SPLIT_K=1,2,4,8,16"` over
@@ -71,8 +79,19 @@ def parse_grid(text: str | None, default: dict) -> dict:
         for item in text.split(";"):
             if item.strip():
                 key, vals = item.split("=")
-                grid[key.strip()] = [int(v) for v in vals.split(",")]
+                grid[key.strip()] = [_grid_value(v) for v in vals.split(",")]
     return grid
+
+
+def _grid_value(text: str):
+    """An int, None for `none`, or the word itself (eviction hints; empty = no hint)."""
+    text = text.strip()
+    if text.lower() == "none":
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return text
 
 
 def expand(grid: dict) -> list[dict]:
@@ -113,6 +132,66 @@ def cuda_train_ok(cfg: dict) -> bool:
     return not (cfg["TILE_M"] == 256 and cfg["WARPS"] == 4)  # not in the extension's dispatch table
 
 
+def probe_pair(mm, vals, x, dy, w_gate, bs, base, kept_flops, repeats, emit, report) -> None:
+    """The gate/up pair against the separate ops, autotuned kernels on both sides.
+
+    Three groups, each paired with its dense counterpart (cuBLAS products and torch's
+    elementwise kernels) so the rows read like the other products':
+      pair_forward     gate, up and silu * mul: three ops / one launch (gate_up_keep)
+      pair_input_grad  the two input gradients and their add / one launch (FUSE 3)
+      pair_act_backward the activation's backward: autograd's three kernels / one kernel
+    """
+    act = torch.nn.functional.silu
+    M, K = x.shape
+    a, dc = x.view(1, 1, M, K), dy.view(1, 1, *dy.shape)
+    up_vals = torch.randn_like(vals) * 0.02
+    w_up = torch.randn_like(w_gate)
+    dy2 = torch.randn_like(dy)
+    dc2 = dy2.view_as(dc)
+    dx = torch.empty_like(x)
+    g, u = mm._forward(a, vals)[0, 0], mm._forward(a, up_vals)[0, 0]
+    saved_act = act(g)
+
+    def autograd_act_backward():  # what autograd runs for h = silu(g) * u, given dh = dy
+        return torch.ops.aten.silu_backward(dy * u, g), dy * saved_act
+
+    groups = {
+        "pair_forward": (
+            lambda: act(x @ w_gate.t()) * (x @ w_up.t()),
+            [("three_ops", lambda: act(mm._forward(a, vals)) * mm._forward(a, up_vals)),
+             ("pair", lambda: v2.gate_up_keep(x, vals, up_vals, mm.by_col, bs)[0])]),
+        "pair_input_grad": (
+            lambda: dy @ w_gate + dy2 @ w_up,
+            [("three_ops", lambda: mm._grad_a(a, vals, dc) + mm._grad_a(a, up_vals, dc2)),
+             ("pair", lambda: v2.dense_times_bsr_sum(dy[None], dy2[None], vals, up_vals, mm.by_row,
+                                                     bs, 1, dx[None], bs))]),
+        "pair_act_backward": (
+            autograd_act_backward,
+            [("three_ops", autograd_act_backward),
+             ("pair", lambda: v2.swiglu_backward(dy, g, u))]),
+    }
+    for product, (dense_fn, variants) in groups.items():
+        row, group, want = dict(base, product=product), [], None
+        for label, fn in variants + variants[:1]:  # the separate ops first and last: the noise floor
+            try:
+                got = fn()
+                got = (got[0] if isinstance(got, tuple) else got).float().reshape(-1)
+                if want is None:
+                    want = got
+                elif float((got - want).abs().max() / want.abs().max()) > 2e-2:
+                    raise ValueError("output differs from the separate ops'")
+                del got
+                t, t_ref = time_paired(fn, dense_fn, repeats)
+                tuned = v2._triton().dense_times_bsr.best_config if product != "pair_act_backward" else ""
+                emit(group, dict(row, mode=label, config=str(tuned), ms=t, cublas_ms=t_ref,
+                                 x_cublas=t / t_ref, gbps=0.0, tflops=2 * kept_flops / t / 1e9, tuner_ms=""))
+            except Exception as exc:  # noqa: BLE001 - a probe records failures and moves on
+                emit(group, dict(row, mode=label, config="", ms=0.0, cublas_ms=0.0, x_cublas=0.0, gbps=0.0,
+                                 tflops=0.0, error=repr(exc)[:200]))
+        ref = statistics.median([r["cublas_ms"] for r in group if not r["error"]] or [0.0])
+        report(f"train {product} M={M} block {bs}  dense {ref:.4f} ms", group)
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--regime", choices=["train", "decode"], required=True)
@@ -135,6 +214,9 @@ def main() -> None:
                         "candidates and record the time the tuner measured for each (tuner_ms)")
     p.add_argument("--autotuned-only", action="store_true",
                    help="time only the autotuner's pick (for sweeps over M, sparsity or shape)")
+    p.add_argument("--pair", action="store_true",
+                   help="train regime, gate/up shape: time the fused gate/up pair (forward, input "
+                        "gradient, activation backward) beside the separate ops")
     p.add_argument("--max-per-thread", type=int, default=128,
                    help="skip forward configs with more accumulator elements per thread than this")
     p.add_argument("--repeats", type=int, default=12)
@@ -176,7 +258,7 @@ def main() -> None:
         ok = sorted((r for r in group if not r["error"]), key=lambda r: r["x_cublas"])
         errs = sum(1 for r in group if r["error"])
         print(f"\n{title}  ({len(ok)} timed, {errs} failed)", flush=True)
-        pinned = ("autotuned", "heuristic", "v2")
+        pinned = ("autotuned", "heuristic", "v2", "three_ops", "pair")
         shown = [x for x in ok if x["mode"] in pinned] + [x for x in ok if x["mode"] not in pinned][: args.top]
         for r in shown:
             tuner = f"  tuner {r['tuner_ms']:.4f} ms" if r.get("tuner_ms") else ""
@@ -396,6 +478,8 @@ def main() -> None:
             del want
             cu = statistics.median(r["cublas_ms"] for r in group if not r["error"])
             report(f"train {product} {shape} M={M} K={K} N={N} block {bs} sparsity {sp}  cuBLAS {cu:.4f} ms", group)
+        if args.pair and shape == "gate_up" and args.impl == "v2":
+            probe_pair(mm, vals, x, dy, w_dense, bs, base, flops * (1 - sp), args.repeats, emit, report)
         torch.cuda.empty_cache()
     f.close()
 
