@@ -19,7 +19,9 @@ dependencies = [
 [project.optional-dependencies]
 # GPU boxes only (triton has no macOS wheels). torch's CUDA builds bundle a
 # compatible triton on Linux; this extra pins a floor for standalone installs.
-gpu = ["triton>=3.2", "ninja>=1.11"]
+# 3.9 is the floor since 2026-11-12: Hopper compiles with the CUDA 13 ptxas there and its
+# wgmma wait fix for kernels with more than 4 warps is in (our best H100 tiles use 8).
+gpu = ["triton>=3.9", "ninja>=1.11"]
 # Phases 4-5 (model integration + training harness). Not needed for kernel work.
 research = [
     "transformers>=4.51",
