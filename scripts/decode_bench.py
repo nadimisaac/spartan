@@ -58,18 +58,20 @@ from pathlib import Path
 import torch
 
 from spartan.models.patch import (
+    apply_timing_condition,
     decoder_layers,
     load_qwen3,
+    load_saved_layouts,
     mlp_param_audit,
-    patch_mlps,
     sparsify_model,
 )
 
 FIELDS = ["model", "impl", "kernel", "block_size", "sparsity", "batch_size", "prompt_tokens",
           "new_tokens", "tokens_per_sec", "ms_per_token", "mlp_ms_per_call", "peak_mem_gb", "gpu",
-          "mode", "mlp_ms_per_call_graph"]
+          "mode", "mlp_ms_per_call_graph", "structure", "trial"]
 # Columns added after the first H100 run, with the value an old row is given when a CSV is upgraded.
-LEGACY_DEFAULTS = {"mode": "eager", "mlp_ms_per_call_graph": ""}
+# structure: blocks, neurons (dense MLPs of reduced width) or layouts:<heal.py --save directory>.
+LEGACY_DEFAULTS = {"mode": "eager", "mlp_ms_per_call_graph": "", "structure": "blocks", "trial": 0}
 GRAPH_WARMUP_STEPS = 3
 
 
@@ -396,7 +398,16 @@ def main() -> None:
     p.add_argument("--cuda-graph", action="store_true",
                    help="static cache + one captured decode step replayed (mode=cuda_graph)")
     p.add_argument("--out", default="results/decode_bench.csv")
+    p.add_argument("--structure", default="blocks", choices=["blocks", "neurons"],
+                   help="neurons: dense MLPs of reduced width on cuBLAS (needs --impl dense)")
+    p.add_argument("--layouts", default="",
+                   help="a heal.py --save directory: time its block layouts (--impl io_aware or masked)")
+    p.add_argument("--trial", type=int, default=0, help="index of this run among repeats of its cell")
     args = p.parse_args()
+    if args.structure == "neurons" and args.impl != "dense":
+        p.error("--structure neurons needs --impl dense")
+    if args.layouts and (args.impl not in ("io_aware", "masked") or args.structure != "blocks"):
+        p.error("--layouts needs --impl io_aware or masked and no --structure")
 
     torch.manual_seed(args.seed)
     device = "cuda"
@@ -404,13 +415,26 @@ def main() -> None:
     model, tok = load_qwen3(args.model, device=device)
     shared = not args.independent_gate_up
 
-    if args.impl != "dense":
-        patch_mlps(model, args.impl, block_size=args.block_size, sparsity=args.sparsity,
-                   seed=args.seed, shared_gate_up=shared, kernel=args.kernel)
+    structure = f"layouts:{Path(args.layouts).name}" if args.layouts else args.structure
+    layouts = None
+    if args.layouts:
+        layouts, _ = load_saved_layouts(args.layouts, model_name=args.model, block_size=args.block_size)
+    dense_mlp_params = mlp_param_audit(model)["mlp_params"]
+    pruned = args.impl != "dense" or args.structure == "neurons"
+    sparsity = args.sparsity if pruned else 0.0
+    if pruned:
+        apply_timing_condition(model, args.impl, block_size=args.block_size, sparsity=args.sparsity,
+                               seed=args.seed, shared_gate_up=shared, structure=args.structure,
+                               layouts=layouts, kernel=args.kernel)
         n_sparsified = sparsify_model(model)
-        print(json.dumps({"sparsified_mlps": n_sparsified, **mlp_param_audit(model)}))
+        audit = mlp_param_audit(model)
+        audit["mlp_kept_fraction"] = audit["mlp_kept_params"] / dense_mlp_params
+        if args.layouts:
+            sparsity = round(1.0 - audit["mlp_kept_fraction"], 4)
+        print(json.dumps({"sparsified_mlps": n_sparsified, **audit}))
     model.eval()
-    mlp = decoder_layers(model)[0].mlp
+    # the per-call MLP timing uses the last layer: with saved layouts the first ones are dense
+    mlp = decoder_layers(model)[-1].mlp
     mode = "cuda_graph" if args.cuda_graph else "eager"
 
     for batch in args.batch_sizes:
@@ -428,10 +452,11 @@ def main() -> None:
         row = dict(model=args.model, impl=args.impl,
                    kernel=args.kernel if args.impl == "io_aware" else "",
                    block_size=args.block_size,
-                   sparsity=args.sparsity if args.impl != "dense" else 0.0,
+                   sparsity=sparsity,
                    batch_size=batch, prompt_tokens=args.prompt_tokens, new_tokens=args.new_tokens,
                    **gen, mlp_ms_per_call=time_mlp_call(mlp, batch), gpu=gpu, mode=mode,
-                   mlp_ms_per_call_graph=time_mlp_call_graph(mlp, batch))
+                   mlp_ms_per_call_graph=time_mlp_call_graph(mlp, batch), structure=structure,
+                   trial=args.trial)
         append_row(Path(args.out), row)
         print(json.dumps(row))
 

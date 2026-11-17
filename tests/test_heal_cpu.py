@@ -13,7 +13,13 @@ transformers = pytest.importorskip("transformers")
 from test_patch_cpu import BS, _tiny_qwen3, _tokens  # noqa: E402
 
 from spartan.layers.masks import layout_to_mask  # noqa: E402
-from spartan.models.patch import decoder_layers, prune_hf_mlps_sequential  # noqa: E402
+from spartan.models.patch import (  # noqa: E402
+    collect_calibration_stats,
+    decoder_layers,
+    prune_hf_mlps_sequential,
+    prune_two_four_in_place,
+    regroup_intermediate_neurons,
+)
 
 _spec = importlib.util.spec_from_file_location(
     "heal", Path(__file__).resolve().parent.parent / "scripts" / "heal.py")
@@ -204,3 +210,47 @@ def test_distill_backward_gives_the_gradient_of_the_whole_batch_loss(ce_weight, 
     for n, p in student.named_parameters():
         if n in want:
             torch.testing.assert_close(p.grad, want[n], rtol=1e-4, atol=1e-7)
+
+
+def test_dropped_neuron_control_removes_whole_neuron_groups_and_survives_training():
+    # The control: sort neurons by score, then keep or drop them in groups of one block.
+    model = _tiny_qwen3()
+    batches = [_tokens(), _tokens(n=2)]
+    regroup_intermediate_neurons(model, batches, "wanda", BS, 0.5, layers={1}, order="score")
+    prune_hf_mlps_sequential(model, batches, "wanda", BS, 0.5, shared=True, seed=0, layers={1},
+                             selection="neurons")
+    layouts = heal_mod.layouts_from_pruned_weights(model, BS, {1})
+    gate = layouts["model.layers.1.mlp.gate_proj.weight"]
+    down = layouts["model.layers.1.mlp.down_proj.weight"]
+    kept_groups = gate.all(1)
+    assert int(kept_groups.sum()) == gate.shape[0] // 2
+    assert torch.equal(gate.any(1), kept_groups)             # a group is all kept or all dropped
+    assert torch.equal(down.all(0), kept_groups) and torch.equal(down.any(0), kept_groups)
+    assert torch.equal(gate, layouts["model.layers.1.mlp.up_proj.weight"])
+    heal_mod.heal(model, _tokens(n=6), layouts, steps=2, lr=1e-3, batch_size=2, block_size=BS, warmup=1)
+    mlp = decoder_layers(model)[1].mlp
+    dead = (~kept_groups).repeat_interleave(BS)
+    assert not mlp.gate_proj.weight[dead].any() and not mlp.down_proj.weight[:, dead].any()
+
+
+def test_two_four_control_keeps_two_of_every_four_inputs_through_training():
+    model = _tiny_qwen3()
+    stats = collect_calibration_stats(model, [_tokens()], layers={1})
+    masks = prune_two_four_in_place(model, stats, {1})
+    assert set(masks) == {f"model.layers.1.mlp.{n}.weight" for n in ("gate_proj", "up_proj", "down_proj")}
+    for mask in masks.values():
+        assert bool((mask.view(mask.shape[0], -1, 4).sum(-1) == 2).all())
+    # the two kept are the two highest |w| * norm of their four
+    w0 = _tiny_qwen3()
+    w = decoder_layers(w0)[1].mlp.gate_proj.weight.detach()
+    score = (w.abs() * stats.act_norms[1]["mlp_in"][None, :]).view(w.shape[0], -1, 4)
+    kept = masks["model.layers.1.mlp.gate_proj.weight"].view_as(score)
+    assert bool((score.masked_fill(~kept, float("inf")).amin(-1)
+                 >= score.masked_fill(kept, float("-inf")).amax(-1)).all())
+    heal_mod.heal(model, _tokens(n=6), {}, steps=2, lr=1e-3, batch_size=2, block_size=BS, warmup=1,
+                  element_masks=masks)
+    params = dict(model.named_parameters())
+    for name, mask in masks.items():
+        assert not params[name][~mask].any()
+        assert params[name][mask].ne(0).float().mean() > 0.99
+    assert decoder_layers(model)[0].mlp.gate_proj.weight.ne(0).float().mean() > 0.99  # layer 0 untouched

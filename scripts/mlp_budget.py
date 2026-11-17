@@ -14,6 +14,12 @@ got faster with sparsity, by how much, and what did not move at all.
 
 One CSV row per (impl, block, component); the printed summary multiplies out one
 MLP (gate and up share a shape, so their products count twice) and all layers.
+
+--reduced-width adds the control that needs no sparse kernel: a dense MLP whose
+intermediate width is (1 - sparsity) x the original (whole neurons dropped, rounded to
+the smallest block size), its nine cuBLAS products each paired against the full-width
+cuBLAS product, and its SiLU-multiply at the reduced width. Rows: impl=dense_reduced and
+impl=elementwise_reduced, with the reduced width in the `inter` column.
 """
 
 from __future__ import annotations
@@ -97,6 +103,12 @@ def _elementwise(g, u, dh, warmup: int, repeats: int, cuda: bool) -> tuple[float
     return _time(fwd, warmup, repeats, cuda)[0], _time(bwd, warmup, repeats, cuda)[0]
 
 
+def reduced_width(inter: int, sparsity: float, group: int) -> int:
+    """Intermediate width of the dropped-neuron control: (1 - sparsity) x inter in whole
+    groups of `group` neurons, at least one group (the count models/patch.narrow_mlps_ keeps)."""
+    return max(1, round((1.0 - sparsity) * (inter // group))) * group
+
+
 def _write(path: Path, rows: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="") as f:
@@ -119,6 +131,9 @@ def main() -> None:
     p.add_argument("--device", default="cuda")
     p.add_argument("--backend", default="triton", choices=["triton", "torch"])
     p.add_argument("--out", default="results/mlp_budget.csv")
+    p.add_argument("--reduced-width", action="store_true",
+                   help="also time a dense MLP of intermediate width (1 - sparsity) x inter on "
+                        "cuBLAS, paired against the full-width products (the dropped-neuron control)")
     p.add_argument("--elementwise-only", action="store_true",
                    help="re-time only the SiLU-multiply rows of an existing --out CSV, "
                         "taking M, hidden and inter from its rows")
@@ -157,23 +172,24 @@ def main() -> None:
 
     rows: list[dict] = []
 
-    def record(impl, block, sparsity, component, timed, calls):
+    def record(impl, block, sparsity, component, timed, calls, inter=None):
         ms, cublas_ms = timed
         rows.append(dict(gpu=gpu, impl=impl, block_size=block, sparsity=sparsity, M=M, hidden=H,
-                         inter=N_INTER, dtype=str(dtype).replace("torch.", ""), component=component,
+                         inter=inter or N_INTER, dtype=str(dtype).replace("torch.", ""), component=component,
                          ms=ms, cublas_ms=cublas_ms or ms, calls_per_mlp=calls))
 
     cublas = {"gate_up": _dense_products(x, w_gu, dh, lambda a, b: a @ b),
               "down": _dense_products(h, w_dn, dy, lambda a, b: a @ b)}
 
-    def run_products(impl, block, sparsity, gate_up, down):
-        # Every product is timed in alternation with the cuBLAS product of the same shape.
+    def run_products(impl, block, sparsity, gate_up, down, inter=None):
+        # Every product is timed in alternation with the full-width cuBLAS product.
         for shape, fns in (("gate_up", gate_up), ("down", down)):
             for kind, fn in fns.items():
                 name = f"{shape}_{kind}"
                 calls = dict(PRODUCTS)[name]
                 ref = None if impl == "cublas" else cublas[shape][kind]
-                record(impl, block, sparsity, name, _time(fn, args.warmup, args.repeats, cuda, ref), calls)
+                record(impl, block, sparsity, name, _time(fn, args.warmup, args.repeats, cuda, ref),
+                       calls, inter)
 
     # cuBLAS and the dense Triton kernel: no sparsity, the two dense baselines.
     run_products("cublas", 0, 0.0, cublas["gate_up"], cublas["down"])
@@ -201,25 +217,45 @@ def main() -> None:
     record("elementwise", 0, 0.0, "activation_forward", (fwd, 0.0), 1)
     record("elementwise", 0, 0.0, "activation_backward", (bwd, 0.0), 1)
 
+    # The dropped-neuron control: the same nine products of a dense MLP with fewer
+    # intermediate neurons, on cuBLAS, and its SiLU-multiply at that width.
+    reduced = reduced_width(N_INTER, args.sparsity, min(args.blocks)) if args.reduced_width else 0
+    if reduced:
+        mm = lambda a, b: a @ b
+        run_products("dense_reduced", 0, args.sparsity,
+                     _dense_products(x, w_gu[:reduced].contiguous(), dh[:, :reduced].contiguous(), mm),
+                     _dense_products(h[:, :reduced].contiguous(), w_dn[:, :reduced].contiguous(), dy, mm),
+                     inter=reduced)
+        rf, rb = _elementwise(g[:, :reduced].contiguous(), u[:, :reduced].contiguous(),
+                              dh[:, :reduced].contiguous(), args.warmup, args.repeats, cuda)
+        record("elementwise_reduced", 0, args.sparsity, "activation_forward", (rf, fwd), 1, reduced)
+        record("elementwise_reduced", 0, args.sparsity, "activation_backward", (rb, bwd), 1, reduced)
+
     _write(Path(args.out), rows)
 
     # Summary: one MLP, then all layers, per implementation. Ratios use the cuBLAS time
     # measured in the same alternation as the product, not the standalone cuBLAS rows.
     elem = sum(r["ms"] * r["calls_per_mlp"] for r in rows if r["impl"] == "elementwise")
+    elem_reduced = sum(r["ms"] * r["calls_per_mlp"] for r in rows if r["impl"] == "elementwise_reduced")
     print(f"{gpu}  M={M}  hidden={H}  inter={N_INTER}  layers={args.layers}  elementwise {elem:.3f} ms per MLP")
-    for impl, bs in sorted({(r["impl"], r["block_size"]) for r in rows if r["impl"] != "elementwise"},
+    for impl, bs in sorted({(r["impl"], r["block_size"]) for r in rows
+                            if not r["impl"].startswith("elementwise")},
                            key=lambda t: (t[0] != "cublas", t[0], t[1])):
         mine = [r for r in rows if r["impl"] == impl and r["block_size"] == bs]
         prod = sum(r["ms"] * r["calls_per_mlp"] for r in mine)
         ref = sum(r["cublas_ms"] * r["calls_per_mlp"] for r in mine)
         label = impl if not bs else f"{impl} block {bs} sparsity {args.sparsity}"
+        mine_elem = elem
+        if impl == "dense_reduced":
+            label = f"dense_reduced, intermediate width {reduced} of {N_INTER} (sparsity {args.sparsity})"
+            mine_elem = elem_reduced
         print(f"\n{label}")
         for r in mine:
             print(f"  {r['component']:22s} {r['ms']:7.3f} ms x{r['calls_per_mlp']}   "
                   f"{r['ms'] / r['cublas_ms']:5.2f}x cuBLAS ({r['cublas_ms']:.3f} ms)")
         print(f"  products per MLP {prod:7.3f} ms = {prod / ref:.3f}x cuBLAS; with elementwise "
-              f"{prod + elem:7.3f} ms = {(prod + elem) / (ref + elem):.3f}x; "
-              f"all layers {(prod + elem) * args.layers:7.1f} ms")
+              f"{prod + mine_elem:7.3f} ms = {(prod + mine_elem) / (ref + elem):.3f}x; "
+              f"all layers {(prod + mine_elem) * args.layers:7.1f} ms")
 
 
 if __name__ == "__main__":

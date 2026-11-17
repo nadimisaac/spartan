@@ -24,7 +24,9 @@ weights go back to bf16 (and are re-masked) before the healed perplexity is scor
 so the row reports the deployable bf16 model.
 
 Memory: 1.06B trainable MLP params in fp32 with two Adam moments plus bf16 everything
-else and 4x2048 activations fits an 80 GB card. No checkpoints are written.
+else and 4x2048 activations fits an 80 GB card. `--save DIR` writes the final bf16 model,
+the tokenizer and the block layouts there (for downstream evaluation and for timing the
+model whose perplexity is quoted); nothing is written during the run.
 
 Recovery options (2026-11-06, the accuracy work). The defaults above are the first
 recipe; each of these changes one thing about it:
@@ -50,6 +52,11 @@ recipe; each of these changes one thing about it:
   parameter budget (`patch.sparsity_profile`): with S the sparsity rises linearly
   with depth from `--sparsity` - S/2 to + S/2; with D the down projection is pruned
   at `--sparsity` - D and gate/up at + D/2. Both apply to one-shot and gradual runs.
+
+- `--regroup-neurons` reorders each pruned MLP's intermediate neurons before any block
+  is chosen (`patch.regroup_intermediate_neurons`): the same order for gate and up
+  rows and down columns, so the model computes the same function and the kernel pays
+  nothing, but neurons that agree on which hidden blocks matter share a block.
 
 Calibration vs. training windows: `calibration_batches` draws `nsamples` windows
 from a seeded permutation of the train split; the heal samples its batches from the
@@ -86,6 +93,8 @@ from spartan.models.patch import (
     load_qwen3,
     mlp_layouts,
     prune_hf_mlps_sequential,
+    prune_two_four_in_place,
+    regroup_intermediate_neurons,
     sparsity_profile,
 )
 from spartan.training.timing import MLPTimer
@@ -97,7 +106,10 @@ FIELDS = ["model", "criterion", "block_size", "sparsity", "skip_layers", "protoc
           # windows of the training source when that is not WikiText-2
           "train_data", "loss", "teacher", "ppl_teacher", "kd_temp", "ce_weight", "train_scope",
           "gradual_until", "other_lr_scale", "kept_fraction", "ppl_heldout_dense", "ppl_heldout_healed",
-          "ppl_heldout_teacher", "curve", "depth_span", "down_shift", "hidden_weight"]
+          "ppl_heldout_teacher", "curve", "depth_span", "down_shift", "hidden_weight",
+          # the accuracy round of 2026-11-13: retained_* is the share of the block score a
+          # top-k layout keeps before and after the neurons are regrouped (mean over layers)
+          "seed", "regroup_neurons", "retained_before", "retained_after", "saved_to", "structure"]
 
 
 @dataclass
@@ -222,12 +234,16 @@ def heal(model, train_chunks: torch.Tensor, layouts_by_param: dict[str, torch.Te
          seed: int = 0, log_every: int = 20, teacher=None, kd_temp: float = 1.0,
          ce_weight: float = 0.0, hidden_weight: float = 0.0, train_scope: str = "mlp",
          gradual: GradualPruning | None = None, eval_every: int = 0, eval_fn=None,
-         curve: list | None = None, other_lr_scale: float = 1.0) -> float:
+         curve: list | None = None, other_lr_scale: float = 1.0,
+         selection: str = "matrix", element_masks: dict | None = None) -> float:
     """Fine-tune with the block layout enforced; returns the final step's loss.
 
     `layouts_by_param` maps a parameter name (as in `model.named_parameters()`) to its
     block layout; parameters without an entry (e.g. the dense early layers) train
-    unmasked. With `gradual`, the MLP weights of `gradual.layers` start with every
+    unmasked. `element_masks` maps a parameter name to a bool mask of its kept entries
+    instead, for patterns that are not block layouts (the 2:4 control). `selection` is
+    passed to the layout choice of gradual pruning ("neurons": the dropped-neuron
+    control). With `gradual`, the MLP weights of `gradual.layers` start with every
     block kept and lose blocks on its schedule instead. `train_scope` "mlp" trains the
     MLP weights only, "layers" everything inside the decoder layers. With `teacher`
     the loss is the logit distillation loss (plus `ce_weight` times the next-token
@@ -267,6 +283,11 @@ def heal(model, train_chunks: torch.Tensor, layouts_by_param: dict[str, torch.Te
         masks[name] = mask
         dropped[name] = ~mask
         hooks.append(p.register_hook(lambda g, m=mask: g * m))
+    for name, mask in (element_masks or {}).items():
+        mask = mask.to(device, torch.bool)
+        masks[name] = mask
+        dropped[name] = ~mask
+        hooks.append(params[name].register_hook(lambda g, m=mask: g * m))
 
     @torch.no_grad()
     def remask():
@@ -285,7 +306,7 @@ def heal(model, train_chunks: torch.Tensor, layouts_by_param: dict[str, torch.Te
                 ws = [getattr(layers[i].mlp, n).weight for n in PROJECTIONS]
                 s_gu, s_down = sparsity[i]
                 layouts = mlp_layouts(*ws, gradual.criterion, block_size, s_gu, shared=True,
-                                      down_sparsity=s_down, layer_stats=stats.act_norms.get(i),
+                                      selection=selection, down_sparsity=s_down, layer_stats=stats.act_norms.get(i),
                                       generator=_layer_generator(seed, i))
                 for n, layout in zip(PROJECTIONS, layouts):
                     name = f"model.layers.{i}.mlp.{n}.weight"
@@ -387,6 +408,14 @@ def main() -> None:
                    help="down_proj pruned at sparsity - D, gate/up at sparsity + D/2 (same budget)")
     p.add_argument("--eval-every", type=int, default=0, help="score 8 test windows every N steps")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--regroup-neurons", action="store_true",
+                   help="reorder each pruned MLP's intermediate neurons before pruning so that "
+                        "blocks hold neurons with similar scores (function-preserving)")
+    p.add_argument("--structure", default="blocks", choices=["blocks", "neurons", "two-four"],
+                   help="what is removed: blocks (the project's layouts), whole intermediate neurons "
+                        "in groups of the block size (a narrower dense MLP, the no-kernel control), "
+                        "or 2 of every 4 inputs (the cuSPARSELt pattern; sparsity must be 0.5, one-shot)")
+    p.add_argument("--save", default="", help="directory for the final model, tokenizer and layouts")
     p.add_argument("--out", default="results/heal_h100.csv")
     args = p.parse_args()
 
@@ -449,6 +478,28 @@ def main() -> None:
         lo, hi = profile[min(pruned_layers)], profile[max(pruned_layers)]
         print(f"sparsity profile: layer {min(pruned_layers)} gate/up {lo[0]:.3f} down {lo[1]:.3f}, "
               f"layer {max(pruned_layers)} gate/up {hi[0]:.3f} down {hi[1]:.3f}", flush=True)
+    if args.structure == "two-four" and (args.sparsity != 0.5 or args.gradual_until > 0
+                                         or args.depth_span or args.down_shift):
+        raise SystemExit("--structure two-four is uniform 50%, one-shot")
+    selection = "neurons" if args.structure == "neurons" else "matrix"
+    element_masks = None
+    retained_before = retained_after = ""
+    if args.structure == "neurons" and args.sparsity:
+        # strongest neurons first, so each group of block_size is a rank band of neurons
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=cuda):
+            regroup_intermediate_neurons(model, batches, args.criterion, args.block_size, profile,
+                                         layers=pruned_layers, order="score")
+        print("dropped-neuron control: intermediate neurons sorted by score", flush=True)
+    elif args.regroup_neurons and args.sparsity:
+        t0 = time.time()
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=cuda):
+            regroup = regroup_intermediate_neurons(model, batches, args.criterion, args.block_size,
+                                                   profile, layers=pruned_layers)
+        retained_before = round(regroup["mean_before"], 4)
+        retained_after = round(regroup["mean_after"], 4)
+        print(f"regrouped intermediate neurons: retained block score {retained_before} -> "
+              f"{retained_after} (mean over {len(pruned_layers)} layers, {time.time() - t0:.0f}s); "
+              f"ppl after regrouping {score(model):.2f} (dense {ppl_dense:.2f})", flush=True)
     gradual = None
     if args.sparsity == 0:
         # Dense control: no pruning, the same fine-tune on the same windows. It is what a
@@ -464,12 +515,20 @@ def main() -> None:
         gradual = GradualPruning(profile, end, args.gradual_every, batches, args.criterion,
                                  pruned_layers)
         layouts, ppl_pruned, protocol = {}, float("nan"), "gradual"
-        print(f"gradual pruning: cubic schedule to {args.sparsity} at step {end}, "
+        print(f"gradual pruning ({args.structure}): cubic schedule to {args.sparsity} at step {end}, "
               f"layout re-chosen every {args.gradual_every} steps", flush=True)
+    elif args.structure == "two-four":
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=cuda):
+            stats = collect_calibration_stats(model, batches, layers=pruned_layers)
+        element_masks = prune_two_four_in_place(model, stats, pruned_layers)
+        del stats
+        layouts, ppl_pruned, protocol = {}, score(model), "two-four one-shot"
+        print(f"ppl pruned {ppl_pruned:.2f} (2:4, {len(element_masks)} weights, no refit)", flush=True)
     else:
         t0 = time.time()
         info = prune_hf_mlps_sequential(model, batches, args.criterion, args.block_size, profile,
-                                        shared=True, seed=args.seed, layers=pruned_layers)
+                                        shared=True, seed=args.seed, layers=pruned_layers,
+                                        selection=selection)
         layouts = layouts_from_pruned_weights(model, args.block_size, pruned_layers)
         print(f"pruned: kept fraction {info['kept_fraction']:.3f} over {len(pruned_layers)} layers, "
               f"{len(layouts)} masked weights ({time.time() - t0:.0f}s)", flush=True)
@@ -486,7 +545,8 @@ def main() -> None:
                       kd_temp=args.kd_temp, ce_weight=args.ce_weight, hidden_weight=args.hidden_weight,
                       train_scope=args.train_scope,
                       gradual=gradual, eval_every=args.eval_every, other_lr_scale=args.other_lr_scale,
-                      eval_fn=lambda: score(model, windows=8), curve=curve)
+                      eval_fn=lambda: score(model, windows=8), curve=curve,
+                      selection=selection, element_masks=element_masks)
     seconds = round(time.time() - t0, 1)
     peak = torch.cuda.max_memory_allocated() / 1e9 if cuda else 0.0
     print(f"healed: final loss {final_loss:.4f}, {seconds}s, peak {peak:.1f} GB", flush=True)
@@ -495,10 +555,24 @@ def main() -> None:
     print(f"ppl healed {ppl_healed:.2f} heldout {ppl_heldout_healed:.2f}", flush=True)
 
     kept_fraction = 1.0
-    if args.sparsity:
+    if element_masks:
+        kept_fraction = (sum(int(m.sum()) for m in element_masks.values())
+                         / sum(m.numel() for m in element_masks.values()))
+    elif args.sparsity:
         final = layouts_from_pruned_weights(model, args.block_size, pruned_layers)
         kept_fraction = sum(int(v.sum()) for v in final.values()) / sum(v.numel() for v in final.values())
         print(f"kept fraction of pruned layers' blocks {kept_fraction:.3f}", flush=True)
+
+    if args.save:
+        save_dir = Path(args.save)
+        save_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(save_dir)
+        tok.save_pretrained(save_dir)
+        final_layouts = (layouts_from_pruned_weights(model, args.block_size, pruned_layers)
+                         if args.sparsity else {})
+        torch.save({"layouts": final_layouts, "block_size": args.block_size, "args": vars(args)},
+                   save_dir / "spartan_layouts.pt")
+        print(f"saved model, tokenizer and {len(final_layouts)} layouts to {save_dir}", flush=True)
 
     row = dict(model=args.model, criterion=args.criterion, block_size=args.block_size,
                sparsity=args.sparsity, skip_layers=args.skip_layers, protocol=protocol,
@@ -515,7 +589,10 @@ def main() -> None:
                ppl_heldout_teacher=ppl_heldout_teacher,
                curve=" ".join(f"{a}:{b}" for a, b in curve),
                depth_span=args.depth_span, down_shift=args.down_shift,
-               hidden_weight=args.hidden_weight if args.distill else "")
+               hidden_weight=args.hidden_weight if args.distill else "",
+               seed=args.seed, regroup_neurons=int(args.regroup_neurons),
+               retained_before=retained_before, retained_after=retained_after, saved_to=args.save,
+               structure=args.structure)
     out.parent.mkdir(parents=True, exist_ok=True)
     new_file = not out.exists()
     with out.open("a", newline="") as f:

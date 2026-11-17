@@ -8,10 +8,12 @@ transformers = pytest.importorskip("transformers")
 from spartan.models.patch import (  # noqa: E402
     collect_calibration_stats,
     decoder_layers,
+    intermediate_permutation,
     mlp_param_audit,
     patch_mlps,
     prune_hf_mlps_in_place,
     prune_unstructured_wanda_in_place,
+    regroup_intermediate_neurons,
     restore_mlp_weights,
     set_model_layouts,
     snapshot_mlp_weights,
@@ -194,3 +196,47 @@ def test_sequential_prune_honours_a_per_layer_profile():
             w = getattr(layer.mlp, name).weight
             blocks = w.view(w.shape[0] // BS, BS, w.shape[1] // BS, BS).abs().sum((1, 3))
             assert (blocks == 0).float().mean() == pytest.approx(s, abs=1.5 / blocks.numel()), (i, name)
+
+
+def test_regrouping_intermediate_neurons_leaves_the_model_function_unchanged():
+    model = _tiny_qwen3()
+    x = _tokens()
+    with torch.no_grad():
+        ref = model(input_ids=x).logits
+    before = decoder_layers(model)[1].mlp.gate_proj.weight.clone()
+    info = regroup_intermediate_neurons(model, [x], "wanda", BS, 0.5, layers={1})
+    after = decoder_layers(model)[1].mlp.gate_proj.weight
+    assert not torch.equal(before, after)  # layer 1 was reordered
+    assert set(info) == {1, "mean_before", "mean_after"}
+    assert info[1]["retained_after"] >= info[1]["retained_before"]
+    with torch.no_grad():
+        torch.testing.assert_close(model(input_ids=x).logits, ref, rtol=1e-5, atol=1e-5)
+
+
+def test_intermediate_permutation_recovers_a_planted_grouping():
+    # 6 groups of 16 neurons; each group's weights live in its own hidden blocks, and half
+    # the groups are 10x stronger. Shuffled, a 50% block layout keeps about half the score;
+    # regrouped, it keeps nearly all of it.
+    g = torch.Generator().manual_seed(0)
+    gate = torch.zeros(INTER, H)
+    down = torch.zeros(H, INTER)
+    for grp in range(INTER // BS):
+        rows = slice(grp * BS, (grp + 1) * BS)
+        for c in (grp % 4, (grp + 1) % 4):
+            cols = slice(c * BS, (c + 1) * BS)
+            scale = 10.0 if grp % 2 == 0 else 1.0
+            gate[rows, cols] = scale * (0.5 + torch.rand(BS, BS, generator=g))
+            down[cols, rows] = scale * (0.5 + torch.rand(BS, BS, generator=g))
+    shuffle = torch.randperm(INTER, generator=g)
+    gate_s, down_s = gate[shuffle], down[:, shuffle]
+    perm, info = intermediate_permutation(gate_s, gate_s.clone(), down_s, BS, 0.5)
+    assert sorted(perm.tolist()) == list(range(INTER))
+    assert info["retained_before"] < 0.8
+    assert info["retained_after"] > 0.97
+    # every new block that holds a strong neuron holds strong neurons of one hidden-block
+    # pattern only (groups 0 and 4 share a pattern and may mix; the weak groups are dropped
+    # whole at 50%, so their order does not change the score)
+    origin = (shuffle[perm] // BS).view(-1, BS)
+    strong = origin[(origin % 2 == 0).any(1)]
+    assert strong.shape[0] == INTER // BS // 2
+    assert bool((strong % 2 == 0).all()) and bool((strong % 4 == strong[:, :1] % 4).all())

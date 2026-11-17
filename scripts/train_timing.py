@@ -9,6 +9,14 @@ to prove the round trip. One CSV row per invocation.
     uv run python scripts/train_timing.py --impl dense
     uv run python scripts/train_timing.py --impl masked   --sparsity 0.5 --block-size 64
     uv run python scripts/train_timing.py --impl io_aware --sparsity 0.5 --block-size 64 --kernel v2
+    uv run python scripts/train_timing.py --impl dense --structure neurons --sparsity 0.5
+    uv run python scripts/train_timing.py --impl io_aware --layouts results/checkpoints/base_sp50
+
+--structure neurons is the control that needs no sparse kernel: the dense MLPs with
+(1 - sparsity) of their intermediate neurons, on cuBLAS. --layouts DIR times the block
+layouts a recovery run saved (heal.py --save DIR: its dense first layers, its depth
+profile), in place of a uniform random layout. --trial N numbers repeated runs of one
+cell for scripts/significance.py; each trial is its own process.
 """
 
 from __future__ import annotations
@@ -22,10 +30,11 @@ import torch
 
 from spartan.data.text import calibration_batches, load_text, tokenize_to_chunks
 from spartan.models.patch import (
+    apply_timing_condition,
     collect_calibration_stats,
     load_qwen3,
+    load_saved_layouts,
     mlp_param_audit,
-    patch_mlps,
     patched_mlps,
     set_model_layouts,
     sparsify_model,
@@ -36,7 +45,29 @@ from spartan.training.timing import MLPTimer
 FIELDS = ["model", "impl", "kernel", "criterion", "block_size", "sparsity", "shared_gate_up", "seed",
           "batch_size", "seq_len", "steps_measured", "ms_per_step", "mlp_ms_per_step",
           "other_ms_per_step", "mlp_share", "tokens_per_sec", "mlp_kept_fraction",
-          "peak_mem_gb", "final_loss", "reload_loss_match", "gpu"]
+          "peak_mem_gb", "final_loss", "reload_loss_match", "gpu", "structure", "trial"]
+
+
+def structure_label(structure: str, layouts_dir: str) -> str:
+    """The CSV's `structure` value: blocks, neurons, or layouts:<directory name>."""
+    return f"layouts:{Path(layouts_dir).name}" if layouts_dir else structure
+
+
+def append_row(out: Path, row: dict, fields: list[str]) -> None:
+    """Append one row. A file with another header is refused, not silently misaligned."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():
+        with out.open(newline="") as f:
+            header = next(csv.reader(f), None)
+        if header != fields:
+            raise SystemExit(f"{out} has a different header (written before the structure and "
+                             f"trial columns existed?): choose a new --out")
+    new_file = not out.exists()
+    with out.open("a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        if new_file:
+            w.writeheader()
+        w.writerow(row)
 
 
 def main() -> None:
@@ -57,24 +88,43 @@ def main() -> None:
     p.add_argument("--data", default="wikitext2", choices=["wikitext2", "fineweb-edu"])
     p.add_argument("--out", default="results/train_timing.csv")
     p.add_argument("--ckpt-dir", default="results/checkpoints")
+    p.add_argument("--structure", default="blocks", choices=["blocks", "neurons"],
+                   help="neurons: dense MLPs of reduced width on cuBLAS (needs --impl dense)")
+    p.add_argument("--layouts", default="",
+                   help="a heal.py --save directory: time its block layouts (--impl io_aware or masked)")
+    p.add_argument("--trial", type=int, default=0, help="index of this run among repeats of its cell")
     args = p.parse_args()
+    if args.structure == "neurons" and args.impl != "dense":
+        p.error("--structure neurons needs --impl dense")
+    if args.layouts and (args.impl not in ("io_aware", "masked") or args.structure != "blocks"
+                         or args.criterion != "random"):
+        p.error("--layouts needs --impl io_aware or masked, and neither --structure nor --criterion")
+    out = Path(args.out)
+    if out.exists():  # fail on a stale header now, not after the run
+        with out.open(newline="") as f:
+            if next(csv.reader(f), None) != FIELDS:
+                p.error(f"{out} has a different header: choose a new --out")
 
     torch.manual_seed(args.seed)
     device = "cuda"
     gpu = torch.cuda.get_device_name(0)
     model, tok = load_qwen3(args.model, device=device)
     shared = not args.independent_gate_up
+    structure = structure_label(args.structure, args.layouts)
     meta = dict(model_name=args.model, impl=args.impl, block_size=args.block_size,
                 sparsity=args.sparsity, seed=args.seed, shared_gate_up=shared,
-                criterion=args.criterion)
+                criterion=args.criterion, structure=structure)
+    layouts = None
+    if args.layouts:
+        layouts, _ = load_saved_layouts(args.layouts, model_name=args.model, block_size=args.block_size)
+    dense_mlp_params = mlp_param_audit(model)["mlp_params"]
 
     chunks = tokenize_to_chunks(load_text(args.data, "train"), tok, args.seq_len)
 
     def build(m):
-        if args.impl == "dense":
-            return
-        patch_mlps(m, args.impl, block_size=args.block_size, sparsity=args.sparsity, seed=args.seed,
-                   shared_gate_up=shared, kernel=args.kernel)
+        apply_timing_condition(m, args.impl, block_size=args.block_size, sparsity=args.sparsity,
+                               seed=args.seed, shared_gate_up=shared, structure=args.structure,
+                               layouts=layouts, kernel=args.kernel)
 
     build(model)
     if args.impl != "dense" and args.criterion != "random":
@@ -86,6 +136,8 @@ def main() -> None:
                           stats=stats, seed=args.seed)
     n_sparsified = sparsify_model(model)  # before the optimizer, deliberately
     audit = mlp_param_audit(model)
+    # against the unpruned model's MLP parameters, so a narrowed dense MLP reads below 1
+    audit["mlp_kept_fraction"] = audit["mlp_kept_params"] / dense_mlp_params
     print(json.dumps({"sparsified_mlps": n_sparsified, **audit}))
 
     model.train()
@@ -116,7 +168,8 @@ def main() -> None:
     tokens_per_sec = args.batch_size * args.seq_len / (summ["ms_per_step"] / 1000.0)
 
     # Checkpoint round trip into a fresh, unsparsified model.
-    tag = f"{args.impl}_{args.criterion}_b{args.block_size}_s{args.sparsity}_seed{args.seed}"
+    tag = (f"{args.impl}_{args.criterion}_b{args.block_size}_s{args.sparsity}_seed{args.seed}"
+           f"_{structure.replace(':', '-')}")
     ckpt = save_checkpoint(Path(args.ckpt_dir) / f"{tag}.pt", model, meta, optimizer=opt, step=args.steps)
     model.eval()
     probe = chunks[:1].to(device)
@@ -132,21 +185,17 @@ def main() -> None:
     match = abs(new_loss - ref_loss) < 1e-3
     print(f"checkpoint round trip: loss {ref_loss:.5f} -> {new_loss:.5f} match={match}")
 
+    pruned = args.impl != "dense" or args.structure == "neurons"
+    sparsity = round(1.0 - audit["mlp_kept_fraction"], 4) if args.layouts else args.sparsity
     row = dict(model=args.model, impl=args.impl, kernel=args.kernel if args.impl == "io_aware" else "",
-               criterion=args.criterion if args.impl != "dense" else "", block_size=args.block_size,
-               sparsity=args.sparsity if args.impl != "dense" else 0.0, shared_gate_up=shared,
+               criterion=("saved" if args.layouts else args.criterion) if args.impl != "dense" else "",
+               block_size=args.block_size,
+               sparsity=sparsity if pruned else 0.0, shared_gate_up=shared,
                seed=args.seed, batch_size=args.batch_size, seq_len=args.seq_len, **summ,
                tokens_per_sec=tokens_per_sec, mlp_kept_fraction=audit["mlp_kept_fraction"],
                peak_mem_gb=torch.cuda.max_memory_allocated() / 1e9, final_loss=loss_val,
-               reload_loss_match=match, gpu=gpu)
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    new_file = not out.exists()
-    with out.open("a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=FIELDS)
-        if new_file:
-            w.writeheader()
-        w.writerow(row)
+               reload_loss_match=match, gpu=gpu, structure=structure, trial=args.trial)
+    append_row(out, row, FIELDS)
     print(json.dumps(row))
 
 

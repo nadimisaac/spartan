@@ -102,8 +102,9 @@ def test_make_prompt_shapes_and_csv_append_upgrades_old_header(tmp_path):
     assert inputs["attention_mask"].shape == (3, PROMPT) and bool(inputs["attention_mask"].all())
 
     fields = decode_bench.FIELDS
-    assert fields[:3] == ["model", "impl", "kernel"] and fields[-2:] == ["mode", "mlp_ms_per_call_graph"]
-    old_fields = fields[:-2]  # the header the first H100 run wrote
+    assert fields[:3] == ["model", "impl", "kernel"]
+    assert fields[-4:] == ["mode", "mlp_ms_per_call_graph", "structure", "trial"]
+    old_fields = fields[:-4]  # the header the first H100 run wrote
     out = tmp_path / "decode.csv"
     out.write_text(",".join(old_fields) + "\n" + ",".join(["x"] * len(old_fields)) + "\n")
 
@@ -113,8 +114,15 @@ def test_make_prompt_shapes_and_csv_append_upgrades_old_header(tmp_path):
     lines = out.read_text().splitlines()
     assert lines[0] == ",".join(fields) and len(lines) == 3
     old, new = lines[1].split(","), lines[2].split(",")
-    assert old[-2:] == ["eager", ""] and old[:-2] == ["x"] * len(old_fields)
+    assert old[-4:] == ["eager", "", "blocks", "0"] and old[:-4] == ["x"] * len(old_fields)
     assert new[fields.index("mode")] == "cuda_graph" and new[fields.index("tokens_per_sec")] == ""
+
+    # a CSV from before the structure and trial columns (the 2026-11-12 header) upgrades too
+    mid_fields = fields[:-2]
+    out.write_text(",".join(mid_fields) + "\n" + ",".join(["x"] * len(mid_fields)) + "\n")
+    decode_bench.append_row(out, row)
+    lines = out.read_text().splitlines()
+    assert lines[0] == ",".join(fields) and lines[1].split(",")[-2:] == ["blocks", "0"]
 
     out.write_text("model,nonsense\n")
     with pytest.raises(ValueError):
