@@ -146,6 +146,13 @@ ladder)
     with "SPARTAN_V2_PAIR=0 SPARTAN_V2_TUNE_BY_DENSITY=0" step results/paper_ladder_step_prefetch_${tag}.csv \
       --impl io_aware --kernel v2 --sparsity 0.5 --block-size $bs
   done
+  # Dense and the default kernel again in this stage, so the rungs are compared with runs
+  # on the same pod even when the `step` stage ran on another one.
+  step results/paper_ladder_step_dense_${tag}.csv --impl dense
+  for bs in 64 128; do
+    step results/paper_ladder_step_final_${tag}.csv --impl io_aware --kernel v2 --sparsity 0.5 --block-size $bs
+  done
+  step results/paper_ladder_step_tillet_${tag}.csv --impl io_aware --kernel tillet --sparsity 0.5 --block-size 64
   # Decode, 8B, batch 1 and 16: everything off, + prefetch, + fused launch, then (default) + eviction hint.
   D="--model $M8B --impl io_aware --kernel v2 --sparsity 0.5 --block-size 64 --batch-sizes 1 16"
   decode results/paper_ladder_decode_dense_${tag}.csv --model $M8B --impl dense --batch-sizes 1 16
