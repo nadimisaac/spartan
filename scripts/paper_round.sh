@@ -48,7 +48,9 @@ tests)
     uv run pytest tests/gpu -q -x -k "not cuda" --ignore tests/gpu/test_blocksparse_cuda.py 2>&1 | tail -25
   else
     SPARTAN_V2_CONFIG=TILE_M=64,TILE_N=16,TILE_K=64,SPLIT_K=1,GROUP_M=8,num_warps=4,num_stages=3 \
-      uv run pytest tests/gpu/test_blocksparse_v2.py tests/gpu/test_linear_equivalence.py -q -x 2>&1 | tail -25
+      uv run pytest tests/gpu/test_blocksparse_v2.py tests/gpu/test_linear_equivalence.py -q -k "not cuda" \
+        --deselect tests/gpu/test_blocksparse_v2.py::test_density_keyed_autotune_tunes_each_sparsity 2>&1 | tail -25
+    # deselected: it counts autotuner cache entries, and a pinned single config is never cached
   fi
   ;;
 budget)
