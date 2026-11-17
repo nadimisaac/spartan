@@ -11,6 +11,7 @@
 # run counting as trial 0. Not yet run on a GPU: written on the laptop on 2026-11-16.
 set -u
 tag=$1; stage=$2
+mkdir -p results  # a fresh pod has none: the sync leaves results/ out
 TRIALS=${TRIALS:-5}
 M8B=Qwen/Qwen3-8B
 SAVED=results/checkpoints/base_sp50
