@@ -27,3 +27,7 @@ outputs/
 .gpu/
 .gpu-runs/
 .gpu
+
+# Kept on disk, out of the repository
+paper/
+docs/kernel-notes.md
