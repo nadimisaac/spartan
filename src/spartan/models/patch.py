@@ -667,7 +667,9 @@ def load_saved_layouts(directory, *, model_name: str | None = None,
         raise ValueError(f"{path}: layouts are for {saved_model!r}, expected {model_name!r}")
     if not rec["layouts"]:
         raise ValueError(f"{path}: no layouts (a dense or 2:4 run)")
-    return {k: v.bool() for k, v in rec["layouts"].items()}, saved_bs
+    # heal.py names a layout after the parameter ("...mlp.down_proj.weight"); the patcher
+    # looks it up by module ("...mlp.down_proj").
+    return {k.removesuffix(".weight"): v.bool() for k, v in rec["layouts"].items()}, saved_bs
 
 
 def patch_mlps_from_layouts(model, layouts: dict[str, torch.Tensor], block_size: int,

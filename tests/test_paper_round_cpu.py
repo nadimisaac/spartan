@@ -100,8 +100,9 @@ def _saved_layouts(tmp_path, layer=1, model_name="tiny"):
     layouts = {f"model.layers.{layer}.mlp.gate_proj": gate,
                f"model.layers.{layer}.mlp.up_proj": gate.clone(),
                f"model.layers.{layer}.mlp.down_proj": down}
-    torch.save({"layouts": layouts, "block_size": BS, "args": {"model": model_name, "sparsity": 0.5}},
-               tmp_path / LAYOUTS_FILE)
+    # saved under the parameter names heal.py writes ("...down_proj.weight")
+    torch.save({"layouts": {f"{k}.weight": v for k, v in layouts.items()}, "block_size": BS,
+                "args": {"model": model_name, "sparsity": 0.5}}, tmp_path / LAYOUTS_FILE)
     return layouts
 
 
