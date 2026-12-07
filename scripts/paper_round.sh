@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The paper's frozen run (docs/gpu-session-checklist.md, Session 3), one stage per call:
+# Frozen paper benchmark driver, one stage per call:
 #   scripts/paper_round.sh <gpu tag: a100|h100> <stage>
 # Stages, in the order to run them:
 #   versions tests budget blocks step step_trials decode decode_trials two_four ladder
@@ -8,7 +8,7 @@
 # Rules the stages keep: one sparsity per process, trials are separate processes with the
 # cells interleaved and dense first and last, checkpoints deleted between training runs.
 # TRIALS (default 5) is the number of runs per headline cell, the stage-`step`/`decode`
-# run counting as trial 0. Not yet run on a GPU: written on the laptop on 2026-11-16.
+# run counting as trial 0.
 set -u
 tag=$1; stage=$2
 mkdir -p results  # a fresh pod has none: the sync leaves results/ out

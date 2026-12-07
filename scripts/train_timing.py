@@ -1,4 +1,4 @@
-"""Minimal training loop for timing only (plan §12, deliverable (d)). No convergence claims.
+"""Minimal training loop for timing sparse and dense MLP configurations.
 
 Patches Qwen3-1.7B's MLPs with the chosen impl, optionally installs criterion-derived
 layouts, sparsifies once, builds AdamW, and runs a few hundred bf16-autocast steps on

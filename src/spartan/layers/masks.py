@@ -11,8 +11,7 @@ Specification (tests/test_masks.py is the executable version of this contract):
 - Generation is Bernoulli with keep-probability (1 - sparsity), drawn from a
   torch.Generator seeded with `seed`: same (shape, block_size, sparsity, seed)
   must reproduce the identical layout on every call, on every machine. The seed
-  is a *parameter* — never hardcode it (the course repo hardcoded 11711; see
-  docs/REBUILD_PLAN.md §4, the checkpoint bug: checkpoint validity depends on this metadata).
+  is an explicit parameter — never hardcode it (checkpoint validity depends on this metadata).
 - Raise ValueError if out_features or in_features is not divisible by block_size.
 
 Two ways to get a layout:

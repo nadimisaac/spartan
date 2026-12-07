@@ -1,4 +1,4 @@
-"""Roofline analysis (this *is* the systems learning).
+"""Roofline model for dense and block-sparse MLP matrix multiplications.
 
 The roofline model answers, per benchmark cell: is this op limited by the ALUs
 or by HBM? Attainable throughput = min(peak_compute, intensity * peak_bandwidth).
@@ -6,19 +6,18 @@ An op whose arithmetic intensity (FLOPs per byte of ideal traffic) is below the
 GPU's machine balance (peak_flops / peak_bandwidth) is memory-bound — that is
 the regime where IO-aware weight skipping can pay.
 
-Implement:
+Functions:
 - arithmetic_intensity(M, K, N, sparsity, bytes_per_el=2) -> float
     Useful FLOPs = 2*M*K*N*(1-sparsity).
     Ideal bytes  = bytes_per_el * (M*K + (1-sparsity)*K*N + M*N).
-    Worth doing by hand: derive why decode (M=1) lands ~1 FLOP/byte and
-    training (M=16k) lands in the hundreds — that asymmetry is plan §6.3.
+    Decode (M=1) lands near ~1 FLOP/byte while prefill/training (M=4k-16k) lands
+    in the hundreds.
 - attainable_tflops(gpu: str, intensity: float) -> float
     min(peak, intensity * bandwidth / 1000) using GPU_SPECS.
 - machine_balance(gpu: str) -> float
-- A plot or table joining a gemm_bench CSV against the model, per GPU: measured
-  TFLOP/s vs. attainable — the headline kernel-sweep figure.
+- join_roofline(csv_in, gpu, csv_out): joins a gemm_bench CSV against the model.
 
-PCIe vs SXM matters (it changed the course results); record the exact variant.
+PCIe vs SXM matters; record the exact GPU variant.
 """
 
 # Peak dense bf16 tensor-core TFLOP/s (no sparsity feature) and HBM GB/s.

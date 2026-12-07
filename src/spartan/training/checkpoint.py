@@ -1,4 +1,4 @@
-"""Metadata-validated checkpoints (the checkpoint bug, plan §4).
+"""Metadata-validated checkpoints for sparse MLP models.
 
 A checkpoint is {"meta": {...}, "model": state_dict, "optimizer": state_dict | None,
 "step": int}. `meta` describes the run: model name, mlp impl, block size, sparsity,

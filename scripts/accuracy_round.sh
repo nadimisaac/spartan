@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The accuracy round of 2026-11-13 on one H100 80GB HBM3 (the accuracy track's card), Qwen3-1.7B
 # at 50% block 64, 1000 steps of FineWeb-Edu per cell, WikiText-2 test unseen. Each stage is one
-# question; the base is the long runs' recipe (docs/kernel-notes.md, 2026-11-13 entry).
+# question; the base is the long recovery runs' recipe.
 #     bash scripts/accuracy_round.sh <band|regroup|profile|controls|all> [out.csv]
 set -u
 STAGE="${1:-all}"

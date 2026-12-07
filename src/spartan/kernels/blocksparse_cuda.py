@@ -3,7 +3,7 @@ block) value tensor, the same `BSRIndex`, the same `matmul(layout, block, mode, 
 interface, so `layers/linear.py` switches kernels with `kernel="cuda"` and the accuracy
 side produces weights exactly as before.
 
-What runs where (docs/kernel-notes.md, 2026-11-06 design entry):
+What runs where:
 
 - M <= DECODE_M rows (decode): `cuda/blocksparse.cu::bsr_decode`, one launch per product.
   A CTA per (block-row, split of its compacted K range), cp.async stages of whole-block

@@ -17,12 +17,9 @@ All three consult a precomputed look-up table built from the block layout, so
 zero blocks are never loaded from HBM — forward *and* both backward grads are
 layout-aware.
 
-Local modifications vs. upstream/course version:
+Local modifications vs. upstream:
   - AUTOTUNE defaults ON, overridable via SPARTAN_AUTOTUNE=0
-    (docs/REBUILD_PLAN.md §4, the de-tuning bug)
   - autotune config lists + cache_results=True
-  - TODO(H100): config space is A100-flavored; extending it (wider tiles, more
-    stages, warp scaling, block-size-aware keys) is spartan kernel work (plan §12).
 """
 
 import os

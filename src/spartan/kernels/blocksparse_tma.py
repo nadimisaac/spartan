@@ -1,6 +1,6 @@
 """Block-sparse GEMM on the Hopper load path: TMA descriptor loads by block coordinate.
 
-Hypothesis under test (docs/kernel-notes.md, "full sweeps on A100 and H100"): on H100
+Hypothesis under test: on H100
 the gather-compacted kernel (`blocksparse_v2`) loses ~45% against Triton's dense
 kernel because its loads are per-element pointer arithmetic from a block index,
 which keeps them off the TMA + wgmma pipeline that Hopper needs to reach its peak.
@@ -111,7 +111,7 @@ def _triton():
         end = tl.load(PTR + r + 1)
 
         acc = tl.zeros((TILE_M, TILE_N), dtype=tl.float32)
-        # Loop-structure experiment (kernel-notes, TMA entry). The TMA coordinates of
+        # Loop-structure experiment. The TMA coordinates of
         # iteration `slot` depend on a scalar index load in the same iteration, which
         # is what the software pipeliner has to hide. PREFETCH_INDEX loads the next
         # slot's index one iteration ahead by hand; DENSE_INDEX drops the index load

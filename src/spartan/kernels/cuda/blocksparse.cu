@@ -19,7 +19,7 @@
 // scratch buffer, and the last CTA to arrive on a block-row (atomic counter, the
 // threadfence-reduction pattern) sums the partials and writes the output: one launch,
 // no memset and no cast kernel. The block index of a stage is read one iteration
-// before the stage is issued. docs/kernel-notes.md, 2026-11-06 design entry.
+// before the stage is issued.
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>

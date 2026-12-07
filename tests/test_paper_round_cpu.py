@@ -1,4 +1,4 @@
-"""CPU spec for what the paper's frozen run needs (docs/gpu-session-checklist.md, Session 3):
+"""CPU spec for the paper benchmark harness:
 the dropped-neuron control, timing a recovery run's saved layouts, the trial column and
 the exact Mann-Whitney test of scripts/significance.py, and the reduced-width rows of
 scripts/mlp_budget.py. Everything runs on a tiny Qwen3 through the torch backend.

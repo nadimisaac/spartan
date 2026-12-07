@@ -1,4 +1,4 @@
-# Kernel-sweep grid: GEMM microbenchmarks (docs/REBUILD_PLAN.md §7).
+# Kernel-sweep grid: GEMM microbenchmarks.
 # Shapes are X(M,K) @ W(K,N) with W the (out=N, in=K) projection.
 # Qwen3 dims per published configs — re-verify against the HF config.json when patching the model.
 shapes:

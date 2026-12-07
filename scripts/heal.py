@@ -1,5 +1,4 @@
-"""Mask-then-heal on block-pruned Qwen3-1.7B (plan §6.4a, allowed by §12.2 as one
-short illustration; no convergence claims).
+"""Recovery fine-tuning and distillation on block-pruned Qwen3-1.7B.
 
 Loads the model, scores the dense perplexity, prunes with the project's best quality
 protocol (first three decoder layers dense + sequential layer-propagated least-squares

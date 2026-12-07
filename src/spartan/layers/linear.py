@@ -17,8 +17,8 @@ kernels' torch backends in tests/test_layers_cpu.py).
                compressed block form and the block-sparse kernel skips zero blocks
                in forward and both backward passes.
 
-Lifecycle of the sparse layers (the checkpoint bug, plan §4)
-------------------------------------------------------------
+Lifecycle of the sparse layers
+------------------------------
 - At construction the layout is either generated from (block_size, sparsity, seed)
   or installed later with set_layout() from a pruning criterion (layers.masks).
 - BlockSparseLinear.sparsify() is the one deliberate structural change: it

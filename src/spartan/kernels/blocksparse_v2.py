@@ -42,7 +42,7 @@ comparison.
 Where IO-awareness lives: the gather touches only kept blocks of B and only the
 X columns those blocks need; a zero block is never addressed. X *rows* are
 still read once per output block-row tile, so L2 reuse of X is bounded by the
-block size (see docs/kernel-notes.md, "L2 reuse bound"); that bound, not the
+block size; that bound, not the
 LUT, is what limits block 16 in the compute-bound regime.
 
 Two backends share all the plumbing: `backend="triton"` launches the kernels;
@@ -210,7 +210,7 @@ def _triton():
         #      S2 is added into the one accumulator, OUT = A @ S + A2 @ S2.
         # In 1 and 2 an A tile is loaded once and used by two products, which is the only
         # way an output tile gets wider than one block of this layout: at block 64 the
-        # tile is capped at 64 columns (kernel-notes 2026-11-05) and the pair makes each
+        # tile is capped at 64 columns and the pair makes each
         # loaded A byte do the work of a 128-column tile. Direct stores only for 1 and 2
         # (the epilogue is not additive, so no split-K).
         TWO_ACC: tl.constexpr = (FUSE == 1) or (FUSE == 2)
@@ -281,9 +281,8 @@ def _triton():
         MASK_M: tl.constexpr = (not UNMASKED) or (M_POW2 % TILE_M != 0)
         MASK_K: tl.constexpr = (not UNMASKED) or (BS % TILE_K != 0)
         # The A and S addresses of a K step depend on the index vectors loaded in that
-        # step, and the pipeliner does not pull those loads forward (measured on the
-        # TMA kernel, kernel-notes 2026-11-04). PREFETCH_INDEX loads the next step's
-        # index vectors one iteration ahead and carries them.
+        # step, and the pipeliner does not pull those loads forward automatically.
+        # PREFETCH_INDEX loads the next step's index vectors one iteration ahead and carries them.
         offs_ck = k_begin + tl.arange(0, TILE_K)
         mask_k = offs_ck < k_end
         j_blk = tl.load(IDX + start + offs_ck // BS, mask=mask_k, other=0)
@@ -465,8 +464,8 @@ def _triton():
         # dg = dh * u * silu'(g) and du = dh * silu(g). Autograd runs this as three
         # elementwise kernels (two for the multiply, one for silu) that read six tensors
         # and write three; this reads three and writes two. The elementwise work is the
-        # part of the MLP that weight sparsity does not shrink (10-15% of the dense MLP,
-        # kernel-notes 2026-11-05), so its bytes are worth halving.
+        # part of the MLP that weight sparsity does not shrink (10-15% of the dense MLP),
+        # so its bytes are worth halving.
         offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = offs < n
         g = tl.load(G + offs, mask=mask, other=0.0).to(tl.float32)
@@ -854,8 +853,8 @@ def fused_gate_up(x2d: torch.Tensor, gate_vals: torch.Tensor, up_vals: torch.Ten
 # the activation is the epilogue), one elementwise backward kernel, one input-gradient
 # launch (FUSE 3: both products into one accumulator and one output), and the two
 # weight-gradient products as before. What that removes is dense-operand traffic, the
-# part of a sparse product that sparsity does not shrink (kernel-notes 2026-11-05, "the
-# fixed term" and "the SiLU-and-multiply does not shrink at all").
+# part of a sparse product that sparsity does not shrink (dense input/output traffic
+# and the SiLU-and-multiply activation).
 
 
 def gate_up_keep(x2d: torch.Tensor, gate_vals: torch.Tensor, up_vals: torch.Tensor,

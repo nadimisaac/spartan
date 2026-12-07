@@ -7,8 +7,7 @@
 # sparsity from "Triton vs. cuBLAS" differences, which are orthogonal.
 #
 # Local modifications vs. the tutorial:
-#   - autotune config list + hardcoded fallback, switchable via SPARTAN_AUTOTUNE
-#     (default ON — see docs/REBUILD_PLAN.md §4, the de-tuning bug)
+#   - autotune config list + hardcoded fallback, switchable via SPARTAN_AUTOTUNE (default ON)
 #   - tl.assume() integer-bound hints
 #   - autotune result caching (cache_results=True)
 

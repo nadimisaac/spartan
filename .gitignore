@@ -10,24 +10,45 @@ build/
 .pytest_cache/
 .ruff_cache/
 
-# Experiment outputs (CSV results are versioned)
+# Canonical paper CSVs are versioned; exploratory/raw outputs stay local
 results/*
-!results/*.csv
+!results/paper_*.csv
+results/paper_*_partial.csv
+results/paper_*_secondpod.csv
+results/paper_*_thirdpod.csv
+!results/accuracy_controls_h100.csv
+!results/accuracy_round_h100.csv
+!results/recover_*.csv
+!results/prune_granularity_h100.csv
+!results/prune_layer_ablation_h100.csv
+!results/prune_compounding_h100.csv
+!results/prune_skip_h100.csv
+!results/prune_reconstruct_h100.csv
+!results/prune_reconstruct_skip_h100.csv
+!results/prune_sequential_h100.csv
+!results/prune_sequential_skip3_32win_h100.csv
 wandb/
 outputs/
 *.ckpt
 *.pt
 
-# OS / editor
+# Paper: version compiled PDF only; keep LaTeX sources and build files local
+paper/*
+!paper/spartan.pdf
+
+# OS / editor / local agent & GPU state
 .DS_Store
 .idea/
 .vscode/
-
-# RunPod state (scripts/gpu.py)
+.claude/
+CLAUDE.md
 .gpu/
 .gpu-runs/
 .gpu
 
-# Kept on disk, out of the repository
-paper/
+# Local notes and personal infra kept on disk
+docs/REBUILD_PLAN.md
+docs/gpu-session-checklist.md
 docs/kernel-notes.md
+scripts/gpu.py
+tests/test_gpu_tool.py

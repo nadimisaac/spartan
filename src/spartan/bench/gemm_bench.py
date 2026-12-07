@@ -1,8 +1,4 @@
-"""Kernel sweep: GEMM microbenchmarks over shape x sparsity x block x dtype (docs/REBUILD_PLAN.md §7).
-
-Harness code — implemented for you so kernel hours go into kernels. The one part
-left to you, deliberately, is *registering ops*: wiring a kernel into the
-registry teaches you its calling convention before you write your own.
+"""Kernel sweep: GEMM microbenchmarks over shape x sparsity x block x dtype.
 
 Usage (GPU box):
     python -m spartan.bench.gemm_bench --config configs/bench/kernel_sweep.yaml \

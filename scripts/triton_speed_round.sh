@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The 2026-11-12 Triton round (docs/kernel-notes.md, same date), one stage per call:
+# Triton 3.9 kernel benchmark round, one stage per call:
 #   scripts/triton_speed_round.sh <gpu tag: a100|h100> <stage>
 # Stages: tests, budget, pair_probe, pair_step, loops, evict, density, decode
 # Every stage appends to results/*_<tag>_t39*.csv and prints a <STAGE>_DONE marker.

@@ -1,4 +1,4 @@
-"""One-shot block-pruning quality study on Qwen3-1.7B (plan §12, deliverable (c)).
+"""One-shot block-pruning quality study on Qwen3-1.7B.
 
 Sweeps criterion x block size x sparsity x gate/up layout sharing, measuring
 perplexity after pruning the HF model's MLP weights in place (no custom kernels in
