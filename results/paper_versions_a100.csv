@@ -1,0 +1,2 @@
+commit,torch,triton,gpu
+no-git-on-pod,2.15.0+cu132,3.9.0,NVIDIA A100-SXM4-80GB

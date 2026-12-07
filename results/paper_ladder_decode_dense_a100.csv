@@ -1,0 +1,3 @@
+model,impl,kernel,block_size,sparsity,batch_size,prompt_tokens,new_tokens,tokens_per_sec,ms_per_token,mlp_ms_per_call,peak_mem_gb,gpu,mode,mlp_ms_per_call_graph,structure,trial
+Qwen/Qwen3-8B,dense,,64,0.0,1,64,128,65.41399880385588,15.287247657775879,0.24347200244665146,16.440730112,NVIDIA A100-SXM4-80GB,cuda_graph,0.2038080021739006,blocks,0
+Qwen/Qwen3-8B,dense,,64,0.0,16,64,128,749.7126220540745,21.341510772705078,0.24129600077867508,17.169598976,NVIDIA A100-SXM4-80GB,cuda_graph,0.2236960008740425,blocks,0

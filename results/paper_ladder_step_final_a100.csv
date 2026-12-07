@@ -1,0 +1,3 @@
+model,impl,kernel,criterion,block_size,sparsity,shared_gate_up,seed,batch_size,seq_len,steps_measured,ms_per_step,mlp_ms_per_step,other_ms_per_step,mlp_share,tokens_per_sec,mlp_kept_fraction,peak_mem_gb,final_loss,reload_loss_match,gpu,structure,trial
+Qwen/Qwen3-1.7B,io_aware,v2,random,64,0.5,True,0,4,2048,180,586.5370880126953,144.478565703498,442.0585223091973,0.24632468884963474,13966.721231143507,0.5019182477678571,48.461586432,7.708712577819824,True,NVIDIA A100-SXM4-80GB,blocks,0
+Qwen/Qwen3-1.7B,io_aware,v2,random,128,0.5,True,0,4,2048,180,578.2976833767361,136.24708300564023,442.05060037109587,0.2356002573105262,14165.714709708189,0.5018601190476191,48.458418176,7.688513278961182,True,NVIDIA A100-SXM4-80GB,blocks,0

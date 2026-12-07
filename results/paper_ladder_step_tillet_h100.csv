@@ -1,0 +1,2 @@
+model,impl,kernel,criterion,block_size,sparsity,shared_gate_up,seed,batch_size,seq_len,steps_measured,ms_per_step,mlp_ms_per_step,other_ms_per_step,mlp_share,tokens_per_sec,mlp_kept_fraction,peak_mem_gb,final_loss,reload_loss_match,gpu,structure,trial
+Qwen/Qwen3-1.7B,io_aware,tillet,random,64,0.5,True,0,4,2048,180,316.94676293267145,95.94070901340909,221.00605391926234,0.30270291491757445,25846.61198051174,0.5019182477678571,48.135898112,7.7087626457214355,True,NVIDIA H100 80GB HBM3,blocks,0

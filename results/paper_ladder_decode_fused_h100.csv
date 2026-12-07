@@ -1,0 +1,3 @@
+model,impl,kernel,block_size,sparsity,batch_size,prompt_tokens,new_tokens,tokens_per_sec,ms_per_token,mlp_ms_per_call,peak_mem_gb,gpu,mode,mlp_ms_per_call_graph,structure,trial
+Qwen/Qwen3-8B,io_aware,v2,64,0.5,1,64,128,119.16852424258747,8.391477584838867,0.17476800084114075,11.074468352,NVIDIA H100 80GB HBM3,cuda_graph,0.0663519985973835,blocks,0
+Qwen/Qwen3-8B,io_aware,v2,64,0.5,16,64,128,1329.6662903144763,12.03309440612793,0.17641600221395493,11.803337216,NVIDIA H100 80GB HBM3,cuda_graph,0.06896000355482101,blocks,0
